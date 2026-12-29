@@ -379,3 +379,186 @@ fun TestDispatcherRedirectSsrfRetryCircuitBreakerAndDlq(t: ^testing.Test) {
 	}
 	t.Equal(failTransport.CallCount(), callsBefore, "open breaker must not invoke transport")
 }
+
+@Test
+fun TestStandardWebhooks10GoldenVectorTortureAndVolatileZeroize(t: ^testing.Test) {
+	// 1. Official Standard Webhooks 1.0 / Svix golden signature vector.
+	let signer = match Signer.FromSecretString("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let goldenPayload = #"{"test": 2432232314}"#
+	let golden = match signer.Sign("msg_p5jXN8AQM9LWM0D4loKWxJek", 1614265330, goldenPayload) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(
+		golden.webhookSignature,
+		"v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=",
+		"exact Standard Webhooks 1.0 golden signature vector",
+	)
+
+	let verifier = match Verifier.FromSecretString("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// 2. Exact timestamp replay window boundaries (tolerance = 300s).
+	let hdrs = golden.ToHeaderMap()
+	// Exact +300s (stale boundary) and -300s (future boundary) MUST pass.
+	match verifier.Verify(hdrs, goldenPayload, 1614265330 + 300) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("exact +300s boundary must pass: " + e.ToString())
+	}
+	match verifier.Verify(hdrs, goldenPayload, 1614265330 - 300) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("exact -300s boundary must pass: " + e.ToString())
+	}
+	// +301s and -301s MUST fail with TimestampOutOfTolerance.
+	match verifier.Verify(hdrs, goldenPayload, 1614265330 + 301) {
+		.Ok(_) => t.Fail("stale +301s must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), "TimestampOutOfTolerance")
+	}
+	match verifier.Verify(hdrs, goldenPayload, 1614265330 - 301) {
+		.Ok(_) => t.Fail("future -301s must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), "TimestampOutOfTolerance")
+	}
+
+	// 3. Non-numeric, negative, overflow, and CRLF timestamps MUST fail with InvalidTimestamp.
+	let badTimestamps: List[String] = [
+		"", "abc", "1614265330.5", "-1614265330", "+1614265330", "99999999999999999999999",
+		"1614265330\r\nX-Injected: 1",
+	]
+	for badTs in badTimestamps {
+		let h: Map[String, String] = [
+			"webhook-id": golden.webhookId,
+			"webhook-timestamp": badTs,
+			"webhook-signature": golden.webhookSignature,
+		]
+		match verifier.Verify(h, goldenPayload, 1614265330) {
+			.Ok(_) => t.Fail("invalid timestamp must fail: " + badTs)
+			.Err(e) => t.Equal(e.kind.ToString(), "InvalidTimestamp", "bad timestamp kind")
+		}
+	}
+
+	// 4. Multi-signature key rotation & unknown version handling.
+	let rotHeadersOk: Map[String, String] = [
+		"webhook-id": golden.webhookId,
+		"webhook-timestamp": golden.webhookTimestamp,
+		"webhook-signature": "v2,unknown_algo_sig v1,AAAAbadOldSig== " + golden.webhookSignature,
+	]
+	match verifier.Verify(rotHeadersOk, goldenPayload, 1614265330) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("multi-signature with v2 + old v1 + valid v1 must accept: " + e.ToString())
+	}
+	let rotHeadersBad: Map[String, String] = [
+		"webhook-id": golden.webhookId,
+		"webhook-timestamp": golden.webhookTimestamp,
+		"webhook-signature": "v1,bad1== v1,bad2== v2,ignored",
+	]
+	match verifier.Verify(rotHeadersBad, goldenPayload, 1614265330) {
+		.Ok(_) => t.Fail("all-bad v1 signatures must reject")
+		.Err(e) => t.Equal(e.kind.ToString(), "SignatureMismatch")
+	}
+	let onlyV2: Map[String, String] = [
+		"webhook-id": golden.webhookId,
+		"webhook-timestamp": golden.webhookTimestamp,
+		"webhook-signature": "v2,only_unknown_version v1,",
+	]
+	match verifier.Verify(onlyV2, goldenPayload, 1614265330) {
+		.Ok(_) => t.Fail("unknown v2 / empty v1 signature must reject")
+		.Err(e) => t.Equal(e.kind.ToString(), "SignatureMismatch")
+	}
+
+	// 5. CRLF header-injection & SSRF zone-id / exotic redirect guards.
+	match signer.Sign("msg_bad\r\nX-Evil: 1", 1614265330, goldenPayload) {
+		.Ok(_) => t.Fail("CRLF in webhook-id must be rejected by Signer")
+		.Err(e) => t.Equal(e.kind.ToString(), "InvalidHeader")
+	}
+	let crlfIdHdrs: Map[String, String] = [
+		"webhook-id": "msg_1\r\nEvil: 1",
+		"webhook-timestamp": golden.webhookTimestamp,
+		"webhook-signature": golden.webhookSignature,
+	]
+	match verifier.Verify(crlfIdHdrs, goldenPayload, 1614265330) {
+		.Ok(_) => t.Fail("CRLF in webhook-id header must be rejected by Verifier")
+		.Err(e) => t.Equal(e.kind.ToString(), "InvalidHeader")
+	}
+	let guard = match SsrfGuard.New(SsrfPolicy.Strict()) {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let emptyResolver = StaticHostResolver.New()
+	match guard.ValidateUrl("https://hooks.example.com/hook\r\nX-Evil: 1", emptyResolver) {
+		.Ok(_) => t.Fail("CRLF in URL must be rejected")
+		.Err(e) => t.Equal(e.kind.ToString(), "InvalidUrl")
+	}
+	match guard.ValidateUrl("https://[fe80::1%25eth0]/hook", emptyResolver) {
+		.Ok(_) => t.Fail("IPv6 zone-id SSRF bypass must be rejected")
+		.Err(e) => t.Assert(e.kind == .SsrfBlocked || e.kind == .InvalidUrl, "zone-id blocked")
+	}
+	match ResolveRedirectLocation("https://hooks.example.com/a", "https://hooks.example.com/b\r\nSet-Cookie: x=1") {
+		.Ok(_) => t.Fail("CRLF in redirect Location must be rejected")
+		.Err(e) => t.Equal(e.kind.ToString(), "RedirectBlocked")
+	}
+	match ResolveRedirectLocation("https://hooks.example.com/a", "file:///etc/passwd") {
+		.Ok(_) => t.Fail("file:// redirect must be rejected")
+		.Err(e) => t.Equal(e.kind.ToString(), "RedirectBlocked")
+	}
+	let dummyTransport = ScriptedTransport.New([])
+	match WebhookDispatcher.New(
+		DispatcherConfig{ userAgent: "bad-ua\r\nX-Inject: 1" },
+		signer,
+		emptyResolver,
+		dummyTransport,
+		.None,
+	) {
+		.Ok(_) => t.Fail("CRLF in userAgent must be rejected")
+		.Err(e) => t.Equal(e.kind.ToString(), "InvalidConfig")
+	}
+
+	// 6. Volatile secret Zeroize() wipes key material in Signer / Verifier / WebhookSecret.
+	var zSigner = match Signer.FromSecretString("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	zSigner.Zeroize()
+	let afterZero = match zSigner.Sign("msg_p5jXN8AQM9LWM0D4loKWxJek", 1614265330, goldenPayload) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(
+		afterZero.webhookSignature != golden.webhookSignature,
+		"zeroized Signer must no longer produce original HMAC signature",
+	)
+	var zVerifier = match Verifier.FromSecretString("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	zVerifier.Zeroize()
+	match zVerifier.Verify(hdrs, goldenPayload, 1614265330) {
+		.Ok(_) => t.Fail("zeroized Verifier must NOT verify original signature")
+		.Err(e) => t.Equal(e.kind.ToString(), "SignatureMismatch")
+	}
+}

@@ -92,3 +92,81 @@ fun TestLiveLoopbackWebhookDeliveryAndWireVerification(t: ^testing.Test) {
 	}
 	t.Equal(serverResult, "ok:msg_live_01:" + payload, "server verified wire Standard Webhooks HMAC signature")
 }
+
+@Test
+fun TestConcurrentRaceSignVerifyAndDispatch8Coroutines(t: ^testing.Test) {
+	let s1 = match WebhookSecret.Parse("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let s2 = match WebhookSecret.Parse("whsec_c2VjcmV0X2tleV92Ml9yb3RhdGlvbl90ZXN0MTIzNDU=") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let signer = match Signer.FromSecrets([s1, s2]) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let verifier = match Verifier.FromSecrets([s2, s1], 300) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	let doneCh: Channel[Bool] = Channel[Bool].New(8)
+	var g: I64 = 0
+	for g < 8 {
+		let gid = g
+		_ = spawn {
+			var ok = true
+			var i: I64 = 0
+			for i < 25 {
+				let id = "msg_race_" + gid.ToString() + "_" + i.ToString()
+				let ts: I64 = 1700000000 + i
+				let payload = #"{"worker":"# + gid.ToString() + #","seq":"# + i.ToString() + "}"
+				match signer.Sign(id, ts, payload) {
+					.Ok(signed) => {
+						match verifier.Verify(signed.ToHeaderMap(), payload, ts + 10) {
+							.Ok(v) => {
+								if v.webhookId != id || v.timestampSec != ts {
+									ok = false
+								}
+							}
+							.Err(_) => {
+								ok = false
+							}
+						}
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				i += 1
+			}
+			_ = doneCh <- ok
+		}
+		g += 1
+	}
+	var passed: I64 = 0
+	var r: I64 = 0
+	for r < 8 {
+		if let .Some(ok) = <-doneCh {
+			if ok {
+				passed += 1
+			}
+		}
+		r += 1
+	}
+	t.Equal(passed, 8, "all 8 concurrent webhook sign/verify coroutines must pass")
+}

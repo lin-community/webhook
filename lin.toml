@@ -1,6 +1,6 @@
 [package]
 name = "webhook"
-version = "0.1.0"
+version = "0.1.1"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin Standard Webhooks / Svix compatible signing & verification and outbound webhook dispatcher with fail-closed SSRF protection, exponential backoff + jitter, circuit breaker, and DLQ callbacks."

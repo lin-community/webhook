@@ -263,6 +263,9 @@ def SsrfGuard {
 
 	/// Fully validates a webhook target URL (scheme, userinfo, host, trailing dots, port, IP/DNS resolution).
 	pub fun ValidateUrl(self, rawUrl: String, resolver: dyn HostResolver) -> ValidatedTarget ! WebhookError {
+		if HasControlOrCrLf(rawUrl) {
+			return .Err(WebhookError.New(.InvalidUrl, "target URL contains CRLF or control characters"))
+		}
 		if rawUrl.Trim().Len() == 0 {
 			return .Err(WebhookError.New(.InvalidUrl, "target URL is empty"))
 		}
@@ -293,6 +296,9 @@ def SsrfGuard {
 		let hostLower = StripIpv6Brackets(rawHost).ToAsciiLower()
 		if hostLower.Len() == 0 {
 			return .Err(WebhookError.New(.InvalidUrl, "empty host"))
+		}
+		if hostLower.Contains("%") {
+			return .Err(WebhookError.New(.SsrfBlocked, "percent-encoded or IPv6 zone-id host blocked: " + rawHost))
 		}
 
 		// Block well-known local/cloud metadata hostnames before DNS.
@@ -357,6 +363,9 @@ def SsrfGuard {
 
 /// Resolves an HTTP `Location` redirect header against `currentUrl` safely before SSRF re-validation.
 pub fun ResolveRedirectLocation(currentUrl: String, location: String) -> String ! WebhookError {
+	if HasControlOrCrLf(location) {
+		return .Err(WebhookError.New(.RedirectBlocked, "redirect Location header contains CRLF or control characters"))
+	}
 	let loc = location.Trim()
 	if loc.Len() == 0 {
 		return .Err(WebhookError.New(.RedirectBlocked, "empty Location header in redirect response"))

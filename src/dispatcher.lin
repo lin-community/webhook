@@ -124,6 +124,9 @@ def WebhookDispatcher {
 		transport: dyn WebhookTransport,
 		dlq: ?DlqCallback,
 	) -> WebhookDispatcher ! WebhookError {
+		if HasControlOrCrLf(cfg.userAgent) {
+			return .Err(WebhookError.New(.InvalidConfig, "userAgent must not contain CRLF or control characters"))
+		}
 		match cfg.retry.Validate() {
 			.Ok(_) => {}
 			.Err(e) => return .Err(WebhookError.New(.InvalidConfig, "invalid retry policy: " + e.ToString()))

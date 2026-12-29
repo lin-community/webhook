@@ -68,6 +68,11 @@ def WebhookSecret {
 	pub fun KeyLen(self) -> I64 {
 		self.key.Len()
 	}
+
+	/// Volatile-zeroizes the raw HMAC secret key bytes in memory.
+	pub fun Zeroize(var self) {
+		crypto.Zeroize(self.key.AsSlice())
+	}
 }
 
 /// Signed Standard Webhooks headers emitted by `Signer`.
@@ -95,7 +100,22 @@ pub struct VerifiedWebhook {
 	pub matchedSecretIndex: I64
 }
 
+fun HasControlOrCrLf(s: String) -> Bool {
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b < 0x20u8 || b == 0x7Fu8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
 fun ParseStrictTimestampSec(s: String) -> ?I64 {
+	if HasControlOrCrLf(s) {
+		return .None
+	}
 	let trimmed = s.Trim()
 	if trimmed.Len() == 0 || trimmed.Len() > 18 {
 		return .None
@@ -116,13 +136,9 @@ fun ParseStrictTimestampSec(s: String) -> ?I64 {
 fun ComputeV1Signature(secret: WebhookSecret, webhookId: String, timestampStr: String, payload: String) -> String {
 	let signedContent = webhookId + "." + timestampStr + "." + payload
 	let mac = crypto.HmacSha256(secret.key.AsSlice(), signedContent.Bytes())
-	let macBytes: List[U8] = []
-	var i = 0
-	for i < 32 {
-		macBytes.Push(mac[i])
-		i += 1
-	}
-	"v1," + encoding.Base64Encode(macBytes.AsSlice())
+	let encoded = encoding.Base64Encode(mac.AsSlice())
+	crypto.Zeroize(mac.AsSlice())
+	"v1," + encoded
 }
 
 fun LookupHeaderCaseInsensitive(headers: Map[String, String], targetLower: String) -> ?String {
@@ -158,8 +174,22 @@ def Signer {
 		.Ok(Signer{ secrets: secrets })
 	}
 
+	/// Volatile-zeroizes all signing secrets held by this signer.
+	pub fun Zeroize(var self) {
+		var i: I64 = 0
+		for i < self.secrets.Len() {
+			var sec = self.secrets[i]
+			sec.Zeroize()
+			self.secrets[i] = sec
+			i += 1
+		}
+	}
+
 	/// Signs `(webhookId, timestampSec, payload)` according to Standard Webhooks 1.0 (`v1,<b64-hmac-sha256>`).
 	pub fun Sign(self, webhookId: String, timestampSec: I64, payload: String) -> SignedHeaders ! WebhookError {
+		if HasControlOrCrLf(webhookId) {
+			return .Err(WebhookError.New(.InvalidHeader, "webhook-id must not contain CRLF or control characters"))
+		}
 		if webhookId.Trim().Len() == 0 {
 			return .Err(WebhookError.New(.InvalidHeader, "webhook-id must not be empty"))
 		}
@@ -209,29 +239,55 @@ def Verifier {
 		.Ok(Verifier{ secrets: secrets; toleranceSec: toleranceSec })
 	}
 
+	/// Volatile-zeroizes all verification secrets held by this verifier.
+	pub fun Zeroize(var self) {
+		var i: I64 = 0
+		for i < self.secrets.Len() {
+			var sec = self.secrets[i]
+			sec.Zeroize()
+			self.secrets[i] = sec
+			i += 1
+		}
+	}
+
 	/// Verifies Standard Webhooks headers and payload against active secrets at `nowSec`.
 	pub fun Verify(self, headers: Map[String, String], payload: String, nowSec: I64) -> VerifiedWebhook ! WebhookError {
-		let webhookId = match LookupHeaderCaseInsensitive(headers, HEADER_WEBHOOK_ID) {
-			.Some(v) => v.Trim()
+		let rawWebhookId = match LookupHeaderCaseInsensitive(headers, HEADER_WEBHOOK_ID) {
+			.Some(v) => v
 			.None => return .Err(WebhookError.New(.InvalidHeader, "missing webhook-id header"))
 		}
+		if HasControlOrCrLf(rawWebhookId) {
+			return .Err(WebhookError.New(.InvalidHeader, "webhook-id contains CRLF or control characters"))
+		}
+		let webhookId = rawWebhookId.Trim()
 		if webhookId.Len() == 0 {
 			return .Err(WebhookError.New(.InvalidHeader, "empty webhook-id header"))
 		}
-		let tsStr = match LookupHeaderCaseInsensitive(headers, HEADER_WEBHOOK_TIMESTAMP) {
-			.Some(v) => v.Trim()
+		let rawTs = match LookupHeaderCaseInsensitive(headers, HEADER_WEBHOOK_TIMESTAMP) {
+			.Some(v) => v
 			.None => return .Err(WebhookError.New(.InvalidHeader, "missing webhook-timestamp header"))
 		}
-		let sigHeader = match LookupHeaderCaseInsensitive(headers, HEADER_WEBHOOK_SIGNATURE) {
-			.Some(v) => v.Trim()
+		if HasControlOrCrLf(rawTs) {
+			return .Err(WebhookError.New(.InvalidTimestamp, "webhook-timestamp contains CRLF or control characters"))
+		}
+		let tsStr = rawTs.Trim()
+		let rawSigHeader = match LookupHeaderCaseInsensitive(headers, HEADER_WEBHOOK_SIGNATURE) {
+			.Some(v) => v
 			.None => return .Err(WebhookError.New(.InvalidHeader, "missing webhook-signature header"))
 		}
+		if HasControlOrCrLf(rawSigHeader) {
+			return .Err(WebhookError.New(.InvalidHeader, "webhook-signature contains CRLF or control characters"))
+		}
+		let sigHeader = rawSigHeader.Trim()
 		if sigHeader.Len() == 0 {
 			return .Err(WebhookError.New(.InvalidHeader, "empty webhook-signature header"))
 		}
 		let tsSec = match ParseStrictTimestampSec(tsStr) {
 			.Some(v) => v
 			.None => return .Err(WebhookError.New(.InvalidTimestamp, "invalid webhook-timestamp: " + tsStr))
+		}
+		if nowSec < 0 {
+			return .Err(WebhookError.New(.TimestampOutOfTolerance, "current timestamp is negative"))
 		}
 		let diff = if nowSec >= tsSec {
 			nowSec - tsSec
