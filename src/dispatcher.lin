@@ -42,7 +42,7 @@ pub struct DeadLetterEvent {
 }
 
 /// Callback invoked whenever a webhook delivery fails terminally.
-pub type DlqCallback = (DeadLetterEvent) -> Unit
+pub alias DlqCallback = (DeadLetterEvent) -> Unit
 
 /// Dispatcher configuration combining SSRF, retry backoff, and circuit breaker policies.
 pub struct DispatcherConfig {
