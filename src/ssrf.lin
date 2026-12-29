@@ -1,0 +1,387 @@
+//! Fail-closed outbound SSRF guard backed by `ip-trie` and `url`.
+//!
+//! Blocks loopback, RFC 1918, CGNAT, link-local, cloud metadata (`169.254.169.254`),
+//! IPv6 ULA, IPv4-mapped IPv6 (`::ffff:0:0/96`), NAT64 (`64:ff9b::/96`), trailing-dot
+//! host bypasses, userinfo smuggling, obfuscated integer/octal/hex IPs, DNS rebinding
+//! multi-record responses, and redirect hops targeting restricted destinations.
+
+import ip_trie
+import std.strings
+import url
+
+/// DIP trait for hostname-to-IP resolution so SSRF validation works identically in Sans-IO tests and live networking.
+pub trait HostResolver {
+	pub fun ResolveHost(self, host: String) -> List[ip_trie.IpAddr] ! WebhookError
+}
+
+/// Deterministic in-memory `HostResolver` for offline & adversarial DNS-rebinding tests.
+pub struct StaticHostResolver {
+	records: Map[String, List[ip_trie.IpAddr]]
+}
+
+def StaticHostResolver {
+	pub fun New() -> StaticHostResolver {
+		StaticHostResolver{ records: [:] }
+	}
+
+	pub fun AddRecord(self, host: String, ips: List[ip_trie.IpAddr]) -> StaticHostResolver {
+		self.records.Set(host.ToAsciiLower(), ips)
+		self
+	}
+}
+
+def StaticHostResolver: HostResolver {
+	pub fun ResolveHost(self, host: String) -> List[ip_trie.IpAddr] ! WebhookError {
+		let key = host.ToAsciiLower()
+		match self.records.Get(key) {
+			.Some(ips) => .Ok(ips)
+			.None => .Err(WebhookError.New(.SsrfBlocked, "DNS resolution failed for host: " + host))
+		}
+	}
+}
+
+/// Outbound SSRF policy configuration (secure fail-closed defaults).
+pub struct SsrfPolicy {
+	/// Allow plaintext `http://` targets (default `false` — HTTPS only).
+	pub allowHttp: Bool = false
+	/// Allow loopback (`127.0.0.0/8`, `::1`, `localhost`) for controlled local testing (default `false`).
+	pub allowLoopback: Bool = false
+	/// Explicit allowed destination ports; empty means `[443]` (or `[80, 443]` when `allowHttp` is true).
+	pub allowedPorts: List[I64] = []
+	/// Explicit extra CIDR allowlist that overrides default private blocks (empty by default).
+	pub allowCidrs: List[String] = []
+	/// Extra operator-configured CIDR denylist.
+	pub denyCidrs: List[String] = []
+	/// Maximum redirect hops allowed with full SSRF re-validation on every hop (default `3`).
+	pub maxRedirects: I64 = 3
+}
+
+def SsrfPolicy {
+	pub fun Strict() -> SsrfPolicy {
+		SsrfPolicy{}
+	}
+}
+
+/// Result of successful SSRF validation.
+pub struct ValidatedTarget {
+	pub normalizedUrl: String
+	pub scheme: String
+	pub host: String
+	pub port: I64
+	pub resolvedIps: List[ip_trie.IpAddr]
+}
+
+const DEFAULT_BLOCKED_CIDRS: Slice[String] = [
+	"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
+	"192.0.0.0/24", "192.0.2.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24",
+	"203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4", "::/128", "::1/128", "100::/64",
+	"2001:db8::/32", "fc00::/7", "fe80::/10", "ff00::/8", "64:ff9b::/96", "64:ff9b:1::/48",
+]
+
+fun IsAllDigitsOrHexPrefix(s: String) -> Bool {
+	if s.Len() == 0 {
+		return false
+	}
+	if s.StartsWith("0x") || s.StartsWith("0X") {
+		if s.Len() <= 2 {
+			return false
+		}
+		var i = 2
+		for i < s.Len() {
+			let b = s.ByteAt(i)
+			let ok = (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F')
+			if !ok {
+				return false
+			}
+			i += 1
+		}
+		return true
+	}
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b < b'0' || b > b'9' {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Detects obfuscated numeric IPv4 representations such as `2130706433`, `0x7f000001`, `0177.0.0.1`, `127.1`.
+fun LooksLikeObfuscatedNumericIp(host: String) -> Bool {
+	if IsAllDigitsOrHexPrefix(host) {
+		return true
+	}
+	let parts = host.Split(".")
+	if parts.Len() >= 2 && parts.Len() <= 4 {
+		var allNumeric = true
+		var hasObfuscation = false
+		for p in parts {
+			if p.Len() == 0 || !IsAllDigitsOrHexPrefix(p) {
+				allNumeric = false
+				break
+			}
+			if p.StartsWith("0x") || p.StartsWith("0X") || (p.Len() > 1 && p.ByteAt(0) == b'0') {
+				hasObfuscation = true
+			}
+		}
+		if allNumeric && (parts.Len() < 4 || hasObfuscation) {
+			return true
+		}
+	}
+	false
+}
+
+fun ParsePortNumber(portStr: String, scheme: String) -> I64 ! WebhookError {
+	if portStr.Len() == 0 {
+		if scheme == "https" {
+			return .Ok(443)
+		}
+		if scheme == "http" {
+			return .Ok(80)
+		}
+		return .Err(WebhookError.New(.InvalidUrl, "unsupported scheme: " + scheme))
+	}
+	var acc: I64 = 0
+	var i = 0
+	for i < portStr.Len() {
+		let b = portStr.ByteAt(i)
+		if b < b'0' || b > b'9' {
+			return .Err(WebhookError.New(.InvalidUrl, "invalid port: " + portStr))
+		}
+		acc = acc * 10 + (b - b'0') as I64
+		if acc > 65535 {
+			return .Err(WebhookError.New(.InvalidUrl, "port out of range: " + portStr))
+		}
+		i += 1
+	}
+	if acc <= 0 {
+		return .Err(WebhookError.New(.InvalidUrl, "port must be >= 1"))
+	}
+	.Ok(acc)
+}
+
+fun StripIpv6Brackets(host: String) -> String {
+	if host.StartsWith("[") && host.EndsWith("]") && host.Len() >= 2 {
+		return host.Slice(1, host.Len() - 1)
+	}
+	host
+}
+
+fun IsLoopbackIp(ip: ip_trie.IpAddr) -> Bool {
+	let norm = ip.Normalize()
+	match norm {
+		.V4(v4) => v4.IsLoopback()
+		.V6(v6) => v6.IsLoopback()
+	}
+}
+
+/// Fail-closed SSRF guard compiled into dual-stack `ip_trie.IpTrie` tables.
+pub struct SsrfGuard {
+	policy: SsrfPolicy
+	denyTrie: ip_trie.IpTrie[String]
+	allowTrie: ip_trie.IpTrie[String]
+}
+
+def SsrfGuard {
+	/// Compiles an `SsrfPolicy` into fast `IpTrie` allow/deny lookup tables.
+	pub fun New(policy: SsrfPolicy) -> SsrfGuard ! WebhookError {
+		if policy.maxRedirects < 0 || policy.maxRedirects > 10 {
+			return .Err(WebhookError.New(.InvalidConfig, "maxRedirects must be between 0 and 10"))
+		}
+		var denyTrie = ip_trie.IpTrie[String].New()
+		var i = 0
+		for i < DEFAULT_BLOCKED_CIDRS.Len() {
+			let cidrStr = DEFAULT_BLOCKED_CIDRS[i]
+			let pfx = match ip_trie.IpPrefix.Parse(cidrStr) {
+				.Ok(p) => p
+				.Err(e) => return .Err(WebhookError.New(.InvalidConfig, "internal CIDR error: " + e.ToString()))
+			}
+			denyTrie.Insert(pfx, cidrStr)
+			i += 1
+		}
+		for extra in policy.denyCidrs {
+			let pfx = match ip_trie.IpPrefix.Parse(extra) {
+				.Ok(p) => p
+				.Err(e) => return .Err(WebhookError.New(.InvalidConfig, "invalid deny CIDR '" + extra + "': " + e.ToString()))
+			}
+			denyTrie.Insert(pfx, extra)
+		}
+		var allowTrie = ip_trie.IpTrie[String].New()
+		for allowCidr in policy.allowCidrs {
+			let pfx = match ip_trie.IpPrefix.Parse(allowCidr) {
+				.Ok(p) => p
+				.Err(e) => return .Err(WebhookError.New(.InvalidConfig, "invalid allow CIDR '" + allowCidr + "': " + e.ToString()))
+			}
+			allowTrie.Insert(pfx, allowCidr)
+		}
+		.Ok(SsrfGuard{ policy: policy; denyTrie: denyTrie; allowTrie: allowTrie })
+	}
+
+	/// Checks a single IP address (normalizing IPv4-mapped IPv6 `::ffff:a.b.c.d` and checking NAT64).
+	pub fun CheckIp(self, rawIp: ip_trie.IpAddr) -> Unit ! WebhookError {
+		let norm = rawIp.Normalize()
+		if self.allowTrie.Contains(norm) {
+			return .Ok(.())
+		}
+		if self.policy.allowLoopback && IsLoopbackIp(norm) {
+			return .Ok(.())
+		}
+		if let .Some(matchedCidr) = self.denyTrie.Lookup(norm) {
+			return .Err(WebhookError.New(.SsrfBlocked, "IP " + rawIp.ToString() + " blocked by SSRF rule " + matchedCidr))
+		}
+		// Extra defense: if IPv6 is IPv4-mapped, also explicitly check the extracted IPv4.
+		if let .Some(v4) = rawIp.ToCanonicalV4() {
+			let v4Ip = ip_trie.IpAddr.FromV4Addr(v4)
+			if !(self.policy.allowLoopback && v4.IsLoopback()) {
+				if let .Some(matchedCidr) = self.denyTrie.Lookup(v4Ip) {
+					return .Err(WebhookError.New(.SsrfBlocked, "IPv4-mapped IP " + rawIp.ToString() + " blocked by " + matchedCidr))
+				}
+			}
+		}
+		.Ok(.())
+	}
+
+	fun CheckPortAllowed(self, port: I64) -> Bool {
+		if self.policy.allowedPorts.Len() > 0 {
+			for p in self.policy.allowedPorts {
+				if p == port {
+					return true
+				}
+			}
+			return false
+		}
+		if port == 443 {
+			return true
+		}
+		if self.policy.allowHttp && port == 80 {
+			return true
+		}
+		false
+	}
+
+	/// Fully validates a webhook target URL (scheme, userinfo, host, trailing dots, port, IP/DNS resolution).
+	pub fun ValidateUrl(self, rawUrl: String, resolver: dyn HostResolver) -> ValidatedTarget ! WebhookError {
+		if rawUrl.Trim().Len() == 0 {
+			return .Err(WebhookError.New(.InvalidUrl, "target URL is empty"))
+		}
+		let parsed = match url.Parse(rawUrl) {
+			.Ok(u) => u
+			.Err(e) => return .Err(WebhookError.New(.InvalidUrl, "malformed URL: " + e.ToString()))
+		}
+		let scheme = parsed.scheme.ToAsciiLower()
+		if scheme != "https" && !(scheme == "http" && self.policy.allowHttp) {
+			return .Err(WebhookError.New(.SsrfBlocked, "disallowed URL scheme: '" + scheme + "'"))
+		}
+		if !parsed.hasAuthority || parsed.host.Len() == 0 {
+			return .Err(WebhookError.New(.InvalidUrl, "URL missing host"))
+		}
+		if parsed.hasUser || parsed.hasPassword || parsed.username.Len() > 0 {
+			return .Err(WebhookError.New(.SsrfBlocked, "URL userinfo is prohibited for webhook delivery"))
+		}
+		let port = try ParsePortNumber(parsed.port, scheme)
+		if !self.CheckPortAllowed(port) {
+			return .Err(WebhookError.New(.SsrfBlocked, "destination port " + port.ToString() + " is not allowed"))
+		}
+
+		let rawHost = parsed.host
+		// Explicitly reject trailing-dot hostnames (e.g. `localhost.`, `169.254.169.254.`, `metadata.google.internal.`).
+		if rawHost.EndsWith(".") {
+			return .Err(WebhookError.New(.SsrfBlocked, "trailing-dot hostnames are blocked: " + rawHost))
+		}
+		let hostLower = StripIpv6Brackets(rawHost).ToAsciiLower()
+		if hostLower.Len() == 0 {
+			return .Err(WebhookError.New(.InvalidUrl, "empty host"))
+		}
+
+		// Block well-known local/cloud metadata hostnames before DNS.
+		if hostLower == "metadata" || hostLower == "metadata.google.internal" ||
+				hostLower == "metadata.goog" || hostLower.EndsWith(".internal") ||
+				hostLower.EndsWith(".local") {
+			return .Err(WebhookError.New(.SsrfBlocked, "restricted internal/metadata hostname: " + hostLower))
+		}
+		if hostLower == "localhost" || hostLower.EndsWith(".localhost") {
+			if !self.policy.allowLoopback {
+				return .Err(WebhookError.New(.SsrfBlocked, "loopback hostname blocked: " + hostLower))
+			}
+			return .Ok(ValidatedTarget{
+				normalizedUrl: rawUrl
+				scheme: scheme
+				host: hostLower
+				port: port
+				resolvedIps: [ip_trie.IpAddr.FromV4(127u8, 0u8, 0u8, 1u8)]
+			})
+		}
+
+		// Reject obfuscated numeric IP encodings (`0x7f000001`, `2130706433`, `0177.0.0.1`, `127.1`).
+		if LooksLikeObfuscatedNumericIp(hostLower) {
+			return .Err(WebhookError.New(.SsrfBlocked, "obfuscated numeric IP host blocked: " + hostLower))
+		}
+
+		// Direct IP literal check (IPv4, IPv6, IPv4-mapped IPv6).
+		if let .Ok(ipLiteral) = ip_trie.IpAddr.Parse(hostLower) {
+			try self.CheckIp(ipLiteral)
+			return .Ok(ValidatedTarget{
+				normalizedUrl: rawUrl
+				scheme: scheme
+				host: hostLower
+				port: port
+				resolvedIps: [ipLiteral]
+			})
+		}
+
+		// Reject single-label non-FQDN hostnames (fail-closed against internal service discovery names like `redis`, `db`).
+		if !hostLower.Contains(".") {
+			return .Err(WebhookError.New(.SsrfBlocked, "single-label internal hostname blocked: " + hostLower))
+		}
+
+		// Resolve hostname and verify EVERY returned IP (fail-closed on empty or any restricted IP).
+		let resolved = try resolver.ResolveHost(hostLower)
+		if resolved.Len() == 0 {
+			return .Err(WebhookError.New(.SsrfBlocked, "DNS resolved zero IP addresses for " + hostLower))
+		}
+		for ip in resolved {
+			try self.CheckIp(ip)
+		}
+
+		.Ok(ValidatedTarget{
+			normalizedUrl: rawUrl
+			scheme: scheme
+			host: hostLower
+			port: port
+			resolvedIps: resolved
+		})
+	}
+}
+
+/// Resolves an HTTP `Location` redirect header against `currentUrl` safely before SSRF re-validation.
+pub fun ResolveRedirectLocation(currentUrl: String, location: String) -> String ! WebhookError {
+	let loc = location.Trim()
+	if loc.Len() == 0 {
+		return .Err(WebhookError.New(.RedirectBlocked, "empty Location header in redirect response"))
+	}
+	if loc.StartsWith("https://") || loc.StartsWith("http://") {
+		return .Ok(loc)
+	}
+	let cur = match url.Parse(currentUrl) {
+		.Ok(u) => u
+		.Err(e) => return .Err(WebhookError.New(.InvalidUrl, "invalid base URL: " + e.ToString()))
+	}
+	if loc.StartsWith("//") {
+		return .Ok(cur.scheme + ":" + loc)
+	}
+	let hostPort = if cur.port.Len() > 0 {
+		cur.host + ":" + cur.port
+	} else {
+		cur.host
+	}
+	if loc.StartsWith("/") {
+		return .Ok(cur.scheme + "://" + hostPort + loc)
+	}
+	// Reject exotic schemes like `file://`, `gopher://`, `javascript:`
+	if loc.Contains("://") || loc.Contains(":") {
+		return .Err(WebhookError.New(.RedirectBlocked, "disallowed redirect Location scheme: " + loc))
+	}
+	.Ok(cur.scheme + "://" + hostPort + "/" + loc)
+}

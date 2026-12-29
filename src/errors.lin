@@ -1,0 +1,62 @@
+//! Error types for `webhook`.
+
+/// Categorized error kinds for webhook signing, verification, SSRF guarding, and delivery.
+pub enum WebhookErrorKind {
+	InvalidSecret
+	InvalidHeader
+	InvalidTimestamp
+	TimestampOutOfTolerance
+	SignatureMismatch
+	SsrfBlocked
+	InvalidUrl
+	RedirectBlocked
+	CircuitOpen
+	DeliveryFailed
+	TransportError
+	InvalidConfig
+}
+
+def WebhookErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidSecret => "InvalidSecret"
+			.InvalidHeader => "InvalidHeader"
+			.InvalidTimestamp => "InvalidTimestamp"
+			.TimestampOutOfTolerance => "TimestampOutOfTolerance"
+			.SignatureMismatch => "SignatureMismatch"
+			.SsrfBlocked => "SsrfBlocked"
+			.InvalidUrl => "InvalidUrl"
+			.RedirectBlocked => "RedirectBlocked"
+			.CircuitOpen => "CircuitOpen"
+			.DeliveryFailed => "DeliveryFailed"
+			.TransportError => "TransportError"
+			.InvalidConfig => "InvalidConfig"
+		}
+	}
+}
+
+/// Structured webhook error with optional HTTP status code (`0` when not applicable).
+pub struct WebhookError {
+	pub kind: WebhookErrorKind
+	pub message: String
+	pub statusCode: I64 = 0
+}
+
+def WebhookError {
+	pub fun New(kind: WebhookErrorKind, message: String) -> WebhookError {
+		WebhookError{ kind: kind; message: message; statusCode: 0 }
+	}
+
+	pub fun WithStatus(kind: WebhookErrorKind, statusCode: I64, message: String) -> WebhookError {
+		WebhookError{ kind: kind; message: message; statusCode: statusCode }
+	}
+}
+
+def WebhookError: ToString {
+	pub fun ToString(self) -> String {
+		if self.statusCode > 0 {
+			return self.kind.ToString() + " (HTTP " + self.statusCode.ToString() + "): " + self.message
+		}
+		self.kind.ToString() + ": " + self.message
+	}
+}

@@ -1,0 +1,69 @@
+//! Live networking `HostResolver` (`std.net.Resolve`) and `WebhookTransport` (`std.http.Client`) for `HAS_NET` targets.
+
+@file:When(BuildTarget.HAS_NET)
+
+import ip_trie
+import std.http
+import std.net
+import std.time
+
+/// OS DNS resolver implementing `HostResolver` via `std.net.Resolve`.
+pub struct SystemHostResolver {}
+
+def SystemHostResolver {
+	pub fun New() -> SystemHostResolver {
+		SystemHostResolver{}
+	}
+}
+
+def SystemHostResolver: HostResolver {
+	pub fun ResolveHost(self, host: String) -> List[ip_trie.IpAddr] ! WebhookError {
+		let addrs = match net.Resolve(host) {
+			.Ok(list) => list
+			.Err(e) => return .Err(WebhookError.New(.TransportError, "DNS resolve failed for '" + host + "': " + e.ToString()))
+		}
+		let out: List[ip_trie.IpAddr] = []
+		for a in addrs {
+			match a {
+				.V4(octets) => out.Push(ip_trie.IpAddr.FromV4Addr(ip_trie.Ipv4Addr.FromOctets(octets)))
+				.V6(octets) => out.Push(ip_trie.IpAddr.FromV6Addr(ip_trie.Ipv6Addr.FromOctets(octets)))
+			}
+		}
+		.Ok(out)
+	}
+}
+
+/// Live HTTP/1.1 `WebhookTransport` backed by `std.http.Client`.
+/// Does not auto-follow redirects so `WebhookDispatcher` re-validates every hop through `SsrfGuard`.
+pub struct HttpWebhookTransport {
+	clientCfg: http.ClientConfig
+}
+
+def HttpWebhookTransport {
+	pub fun New(timeoutMs: I64) -> HttpWebhookTransport {
+		let dur = time.Duration.FromMillis(if timeoutMs > 0 { timeoutMs } else { 5000 })
+		HttpWebhookTransport{
+			clientCfg: http.ClientConfig{ connectTimeout: dur; readTimeout: dur; writeTimeout: dur }
+		}
+	}
+}
+
+def HttpWebhookTransport: WebhookTransport {
+	pub fun Send(self, req: TransportRequest) -> TransportResponse ! WebhookError {
+		var httpReq = http.Request.New(req.method, req.url)
+		for k in req.headers.Keys() {
+			if let .Some(v) = req.headers.Get(k) {
+				match httpReq.SetHeader(k, v) {
+					.Ok(_) => {}
+					.Err(e) => return .Err(WebhookError.New(.InvalidHeader, "invalid header '" + k + "': " + e.ToString()))
+				}
+			}
+		}
+		httpReq.SetBody(req.body)
+		let resp = match http.SendWith(httpReq, self.clientCfg) {
+			.Ok(r) => r
+			.Err(e) => return .Err(WebhookError.New(.TransportError, "HTTP transport error: " + e.ToString()))
+		}
+		.Ok(TransportResponse{ statusCode: resp.status; headers: resp.headers; body: resp.body })
+	}
+}

@@ -1,0 +1,381 @@
+//! Unit and adversarial security tests for `webhook` (Standard Webhooks signing, SSRF guard, retries, breaker, DLQ).
+
+@file:When(BuildTarget.IS_TEST)
+
+import ip_trie
+import resilience
+import std.sync
+import std.testing
+
+const TEST_SECRET_1: String = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
+const TEST_SECRET_2: String = "whsec_c2VjcmV0X2tleV92Ml9yb3RhdGlvbl90ZXN0MTIzNDU="
+
+struct ScriptedTransportState {
+	responses: List[TransportResponse]
+	calls: List[TransportRequest]
+	idx: I64
+}
+
+struct ScriptedTransport {
+	lock: sync.RwLock[ScriptedTransportState]
+}
+
+def ScriptedTransport {
+	fun New(responses: List[TransportResponse]) -> ScriptedTransport {
+		ScriptedTransport{
+			lock: sync.RwLock[ScriptedTransportState].New(ScriptedTransportState{ responses: responses; calls: []; idx: 0 })
+		}
+	}
+
+	fun CallCount(self) -> I64 {
+		var g = self.lock.Read()
+		defer {
+			g.Unlock()
+		}
+		g.Get().calls.Len()
+	}
+
+	fun LastRequest(self) -> ?TransportRequest {
+		var g = self.lock.Read()
+		defer {
+			g.Unlock()
+		}
+		let calls = g.Get().calls
+		if calls.Len() == 0 {
+			return .None
+		}
+		.Some(calls[calls.Len() - 1])
+	}
+}
+
+def ScriptedTransport: WebhookTransport {
+	pub fun Send(self, req: TransportRequest) -> TransportResponse ! WebhookError {
+		var g = self.lock.Write()
+		defer {
+			g.Unlock()
+		}
+		let st = g.Get()
+		st.calls.Push(req)
+		if st.idx >= st.responses.Len() {
+			return .Err(WebhookError.New(.TransportError, "connection reset by peer"))
+		}
+		let resp = st.responses[st.idx]
+		st.idx += 1
+		.Ok(resp)
+	}
+}
+
+@Test
+fun TestStandardWebhooksSignVerifyRotationAndReplay(t: ^testing.Test) {
+	let s1 = match WebhookSecret.Parse(TEST_SECRET_1) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let s2 = match WebhookSecret.Parse(TEST_SECRET_2) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let signer = match Signer.FromSecrets([s1, s2]) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	let payload = #"{"event":"invoice.paid","amount":4200}"#
+	let signed = match signer.Sign("msg_01J00001", 1700000000, payload) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(signed.webhookSignature.StartsWith("v1,"), "signature must carry v1, prefix")
+	t.Assert(signed.webhookSignature.Contains(" v1,"), "multi-secret rotation emits space-separated v1 signatures")
+
+	// Verify with case-insensitive header names against rotated second secret only
+	let mixedHeaders: Map[String, String] = [
+		"Webhook-Id": signed.webhookId,
+		"Webhook-Timestamp": signed.webhookTimestamp,
+		"Webhook-Signature": "v2,ignored_future_sig " + signed.webhookSignature,
+	]
+	let verifierNewOnly = match Verifier.FromSecrets([s2], 300) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let verified = match verifierNewOnly.Verify(mixedHeaders, payload, 1700000120) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(verified.webhookId, "msg_01J00001", "verified webhook id")
+	t.Equal(verified.matchedSecretIndex, 0, "matched rotated secret")
+
+	// Tampered payload MUST fail signature check
+	match verifierNewOnly.Verify(mixedHeaders, #"{"event":"invoice.paid","amount":9999}"#, 1700000120) {
+		.Ok(_) => t.Fail("tampered payload must fail verification")
+		.Err(e) => t.Equal(e.kind.ToString(), "SignatureMismatch", "tampered payload kind")
+	}
+
+	// Replay outside tolerance window (301s old) MUST fail
+	match verifierNewOnly.Verify(mixedHeaders, payload, 1700000301) {
+		.Ok(_) => t.Fail("stale replay must fail tolerance check")
+		.Err(e) => t.Equal(e.kind.ToString(), "TimestampOutOfTolerance", "stale replay kind")
+	}
+
+	// Far-future timestamp MUST also fail
+	match verifierNewOnly.Verify(mixedHeaders, payload, 1699999000) {
+		.Ok(_) => t.Fail("far-future timestamp must fail tolerance check")
+		.Err(e) => t.Equal(e.kind.ToString(), "TimestampOutOfTolerance", "future timestamp kind")
+	}
+}
+
+@Test
+fun TestSsrfGuardFailClosedVectors(t: ^testing.Test) {
+	let guard = match SsrfGuard.New(SsrfPolicy.Strict()) {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let pubIp = match ip_trie.IpAddr.Parse("93.184.216.34") {
+		.Ok(ip) => ip
+		.Err(_) => return
+	}
+	let privIp = match ip_trie.IpAddr.Parse("10.0.0.5") {
+		.Ok(ip) => ip
+		.Err(_) => return
+	}
+	let resolver = StaticHostResolver.New()
+		.AddRecord("hooks.example.com", [pubIp])
+		.AddRecord("rebind.attacker.example", [pubIp, privIp])
+
+	// Public HTTPS endpoint passes
+	let okTarget = match guard.ValidateUrl("https://hooks.example.com/v1/events", resolver) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("expected public HTTPS URL to pass: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(okTarget.port, 443, "default HTTPS port")
+
+	// Comprehensive SSRF attack vectors MUST all be blocked fail-closed!
+	let blockedUrls: List[String] = [
+		"http://hooks.example.com/hook",
+		"https://127.0.0.1/hook",
+		"https://127.0.0.2/hook",
+		"https://10.0.0.1/hook",
+		"https://172.16.0.1/hook",
+		"https://192.168.1.10/hook",
+		"https://100.64.0.1/hook",
+		"https://169.254.169.254/latest/meta-data/",
+		"https://0.0.0.0/hook",
+		"https://[::1]/hook",
+		"https://[fc00::1]/hook",
+		"https://[fd12:3456::1]/hook",
+		"https://[fe80::1]/hook",
+		"https://[::ffff:127.0.0.1]/hook",
+		"https://[::ffff:169.254.169.254]/hook",
+		"https://[64:ff9b::169.254.169.254]/hook",
+		"https://localhost/hook",
+		"https://localhost./hook",
+		"https://169.254.169.254./hook",
+		"https://metadata.google.internal/computeMetadata/v1/",
+		"https://metadata.google.internal./computeMetadata/v1/",
+		"https://user:pass@hooks.example.com/hook",
+		"https://0x7f000001/hook",
+		"https://2130706433/hook",
+		"https://0177.0.0.1/hook",
+		"https://127.1/hook",
+		"https://redis/hook",
+		"https://hooks.example.com:6379/hook",
+		"https://rebind.attacker.example/hook",
+	]
+	// plaintext HTTP blocked by default
+	// IPv4 loopback
+	// loopback /8
+	// RFC 1918
+	// RFC 1918
+	// RFC 1918
+	// CGNAT RFC 6598
+	// cloud metadata IMDS
+	// unspecified
+	// IPv6 loopback
+	// IPv6 ULA
+	// IPv6 ULA
+	// IPv6 link-local
+	// IPv4-mapped IPv6 loopback
+	// IPv4-mapped IPv6 metadata
+	// NAT64 metadata
+	// localhost
+	// trailing-dot localhost
+	// trailing-dot metadata IP
+	// GCP metadata
+	// trailing-dot GCP metadata
+	// userinfo smuggling
+	// hex IP obfuscation
+	// decimal integer IP obfuscation
+	// octal IP obfuscation
+	// short IPv4 obfuscation
+	// single-label internal DNS
+	// non-443 internal port
+	// multi-A DNS rebinding with 1 private IP
+	for bad in blockedUrls {
+		match guard.ValidateUrl(bad, resolver) {
+			.Ok(_) => t.Fail("SSRF vector MUST be blocked: " + bad)
+			.Err(e) => t.Assert(
+				e.kind == .SsrfBlocked || e.kind == .InvalidUrl,
+				"expected SsrfBlocked/InvalidUrl for " + bad + ", got " + e.ToString(),
+			)
+		}
+	}
+}
+
+@Test
+fun TestDispatcherRedirectSsrfRetryCircuitBreakerAndDlq(t: ^testing.Test) {
+	let pubIp = match ip_trie.IpAddr.Parse("93.184.216.34") {
+		.Ok(ip) => ip
+		.Err(_) => return
+	}
+	let resolver = StaticHostResolver.New()
+		.AddRecord("hooks.example.com", [pubIp])
+		.AddRecord("hop2.example.com", [pubIp])
+	let signer = match Signer.FromSecretString(TEST_SECRET_1) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// 1. Redirect to metadata IP MUST be blocked without touching 169.254.169.254
+	let redirHdrs: Map[String, String] = ["Location": "https://169.254.169.254/latest/meta-data/"]
+	let redirTransport = ScriptedTransport.New([TransportResponse{ statusCode: 302; headers: redirHdrs; body: "" }])
+	let dlqEvents: List[DeadLetterEvent] = []
+	let dlqCb: DlqCallback = { (ev) => dlqEvents.Push(ev) }
+
+	let dispRedir = match WebhookDispatcher.New(DispatcherConfig{}, signer, resolver, redirTransport, .Some(dlqCb)) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match dispRedir.DispatchAt("msg_redir", "https://hooks.example.com/hook", #"{"a":1}"#, 1700000000, 1000) {
+		.Ok(_) => t.Fail("redirect to IMDS 169.254.169.254 must be blocked")
+		.Err(e) => t.Equal(e.kind.ToString(), "SsrfBlocked", "redirect SSRF kind")
+	}
+	t.Equal(redirTransport.CallCount(), 1, "must NOT send second request to redirected IMDS IP")
+	t.Equal(dlqEvents.Len(), 1, "blocked redirect emits DLQ event")
+
+	// 2. Exponential backoff + jitter retry on 503 -> 429 -> 200 OK
+	let retryTransport = ScriptedTransport.New([
+		TransportResponse{ statusCode: 503; headers: [:]; body: "busy" },
+		TransportResponse{ statusCode: 429; headers: [:]; body: "rate limited" },
+		TransportResponse{ statusCode: 200; headers: [:]; body: "ok" },
+	])
+	let retryCfg = DispatcherConfig{
+		retry: resilience.RetryPolicy{
+			maxAttempts: 4
+			baseDelayMs: 50
+			maxDelayMs: 500
+			maxElapsedMs: 5000
+			backoff: .Exponential
+			jitter: true
+		}
+		breaker: resilience.BreakerOptions{
+			failureThreshold: 2
+			openDurationMs: 10000
+			halfOpenMaxProbes: 1
+			successThreshold: 1
+		}
+	}
+	let dispRetry = match WebhookDispatcher.New(retryCfg, signer, resolver, retryTransport, .Some(dlqCb)) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let rep = match dispRetry.DispatchAt("msg_retry", "https://hooks.example.com/hook", #"{"ok":true}"#, 1700000000, 2000) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(rep.delivered, "should succeed on 3rd attempt")
+	t.Equal(rep.attempts, 3, "3 total attempts")
+	t.Equal(rep.finalStatusCode, 200, "final HTTP 200")
+	t.Assert(rep.totalBackoffMs >= 0, "backoff tracked")
+
+	// 3. Circuit breaker trips after 2 consecutive terminal failures, blocking 3rd dispatch immediately
+	let failTransport = ScriptedTransport.New([
+		TransportResponse{ statusCode: 500; headers: [:]; body: "err" },
+		TransportResponse{ statusCode: 500; headers: [:]; body: "err" },
+		TransportResponse{ statusCode: 500; headers: [:]; body: "err" },
+		TransportResponse{ statusCode: 500; headers: [:]; body: "err" },
+	])
+	let breakerCfg = DispatcherConfig{
+		retry: resilience.RetryPolicy{
+			maxAttempts: 2
+			baseDelayMs: 10
+			maxDelayMs: 100
+			maxElapsedMs: 1000
+			backoff: .Exponential
+			jitter: false
+		}
+		breaker: resilience.BreakerOptions{
+			failureThreshold: 2
+			openDurationMs: 15000
+			halfOpenMaxProbes: 1
+			successThreshold: 1
+		}
+	}
+	let dispBreaker = match WebhookDispatcher.New(breakerCfg, signer, resolver, failTransport, .Some(dlqCb)) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let rFail1 = match dispBreaker.DispatchAt("msg_f1", "https://hooks.example.com/hook", "{}", 1700000000, 3000) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(!rFail1.delivered, "fail 1 exhausted")
+	let rFail2 = match dispBreaker.DispatchAt("msg_f2", "https://hooks.example.com/hook", "{}", 1700000000, 3100) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(!rFail2.delivered, "fail 2 trips breaker")
+	t.Equal(dispBreaker.BreakerStateAt("hooks.example.com:443", 3200).ToString(), "Open", "breaker must be Open")
+
+	// 3rd call must be rejected immediately with CircuitOpen without calling transport
+	let callsBefore = failTransport.CallCount()
+	match dispBreaker.DispatchAt("msg_f3", "https://hooks.example.com/hook", "{}", 1700000000, 3300) {
+		.Ok(_) => t.Fail("expected CircuitOpen error")
+		.Err(e) => t.Equal(e.kind.ToString(), "CircuitOpen", "circuit open error kind")
+	}
+	t.Equal(failTransport.CallCount(), callsBefore, "open breaker must not invoke transport")
+}

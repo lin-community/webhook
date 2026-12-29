@@ -1,0 +1,94 @@
+//! Live loopback HTTP webhook delivery & Standard Webhooks verification test (`HAS_NET` + `HAS_THREADS`).
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS && BuildTarget.IS_TEST)
+
+import std.http
+import std.net
+import std.testing
+import std.time
+
+@Test
+fun TestLiveLoopbackWebhookDeliveryAndWireVerification(t: ^testing.Test) {
+	let secret = "whsec_bGl2ZV9sb29wYmFja193ZWJob29rX3Rlc3Rfa2V5XzMyYg=="
+	let signer = match Signer.FromSecretString(secret) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let verifier = match Verifier.FromSecretString(secret) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	let bindAddr = net.SocketAddr.New(net.IpAddr.V4([127u8, 0u8, 0u8, 1u8]), 0u16)
+	var server = match http.Server.Bind(bindAddr, http.ServerConfig{}) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("failed to bind loopback HTTP server: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		server.Close()
+	}
+	let port = server.LocalAddr().port as I64
+	let nowSec: I64 = 1700000000
+
+	let verifiedCh = Channel[String].New(1)
+	_ = spawn {
+		_ = server.ServeOne({
+			(req) => match verifier.Verify(req.headers, req.body, nowSec + 5) {
+				.Ok(v) => {
+					_ = verifiedCh <- "ok:" + v.webhookId + ":" + req.body
+					http.Response.Ok(#"{"received":true}"#)
+				}
+				.Err(e) => {
+					_ = verifiedCh <- "err:" + e.ToString()
+					http.Response.New(401, "Unauthorized", e.ToString())
+				}
+			}
+		})
+	}
+
+	// Explicit opt-in loopback + ephemeral port policy ONLY for controlled local integration test.
+	let cfg = DispatcherConfig{
+		ssrf: SsrfPolicy{
+			allowHttp: true
+			allowLoopback: true
+			allowedPorts: [port]
+			maxRedirects: 2
+		}
+		sleepOnRetry: false
+	}
+	let dispatcher = match WebhookDispatcher.New(cfg, signer, SystemHostResolver.New(), HttpWebhookTransport.New(3000), .None) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	let targetUrl = "http://127.0.0.1:" + port.ToString() + "/webhooks/incoming"
+	let payload = #"{"event":"order.created","order_id":"ord_99"}"#
+	let report = match dispatcher.DispatchAt("msg_live_01", targetUrl, payload, nowSec, time.NowNanos() / 1000000) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("live loopback webhook delivery failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(report.delivered, "live loopback webhook should be delivered")
+	t.Equal(report.finalStatusCode, 200, "receiver responded HTTP 200")
+	t.Equal(report.attempts, 1, "delivered on first attempt")
+
+	let serverResult = match <-verifiedCh {
+		.Some(v) => v
+		.None => ""
+	}
+	t.Equal(serverResult, "ok:msg_live_01:" + payload, "server verified wire Standard Webhooks HMAC signature")
+}

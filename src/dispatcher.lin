@@ -1,0 +1,434 @@
+//! Outbound webhook dispatcher with SSRF guard + redirect re-validation,
+//! exponential backoff + jitter (`resilience.RetryPolicy`), per-endpoint circuit breaker
+//! (`resilience.CircuitBreakerCore`), and Dead Letter Queue (`DlqCallback`).
+
+import resilience
+import std.rand
+import std.strings
+import std.sync
+import std.time
+
+/// Outbound HTTP request handed to a `WebhookTransport` after SSRF validation & signing.
+pub struct TransportRequest {
+	pub method: String
+	pub url: String
+	pub resolvedIp: String
+	pub headers: Map[String, String]
+	pub body: String
+}
+
+/// HTTP response returned by a `WebhookTransport` (must NOT silently follow redirects!).
+pub struct TransportResponse {
+	pub statusCode: I64
+	pub headers: Map[String, String]
+	pub body: String
+}
+
+/// DIP trait for executing outbound webhook HTTP requests.
+/// Implementations must NOT automatically follow redirects so the dispatcher can re-validate every hop.
+pub trait WebhookTransport {
+	pub fun Send(self, req: TransportRequest) -> TransportResponse ! WebhookError
+}
+
+/// Dead-letter event delivered to `DlqCallback` when delivery exhausts retries or fails terminally.
+pub struct DeadLetterEvent {
+	pub webhookId: String
+	pub targetUrl: String
+	pub payload: String
+	pub attempts: I64
+	pub lastStatusCode: I64
+	pub lastError: String
+	pub timestampSec: I64
+}
+
+/// Callback invoked whenever a webhook delivery fails terminally.
+pub type DlqCallback = (DeadLetterEvent) -> Unit
+
+/// Dispatcher configuration combining SSRF, retry backoff, and circuit breaker policies.
+pub struct DispatcherConfig {
+	pub ssrf: SsrfPolicy = SsrfPolicy.Strict()
+	pub retry: resilience.RetryPolicy = resilience.RetryPolicy.Default()
+	pub breaker: resilience.BreakerOptions = resilience.BreakerOptions.Default()
+	pub userAgent: String = "lin-webhook/0.1.0"
+	pub rngSeed: U64 = 0x517CC1B727220A95u64
+	/// When true, sleeps for computed backoff durations between retries (disabled in fast unit tests).
+	pub sleepOnRetry: Bool = false
+}
+
+/// Structured report returned by `WebhookDispatcher.DispatchAt`.
+pub struct DeliveryReport {
+	pub webhookId: String
+	pub delivered: Bool
+	pub attempts: I64
+	pub finalStatusCode: I64
+	pub totalBackoffMs: I64
+	pub redirectCount: I64
+	pub errorMessage: String
+}
+
+struct DispatcherMutable {
+	breakers: Map[String, resilience.CircuitBreakerCore]
+	rng: rand.Rng
+}
+
+@When(BuildTarget.HAS_THREADS)
+fun SleepBackoffMs(ms: I64) {
+	if ms > 0 {
+		time.SleepMillis(ms)
+	}
+}
+
+@When(!BuildTarget.HAS_THREADS)
+fun SleepBackoffMs(ms: I64) {
+	_ = ms
+}
+
+fun IsRedirectStatus(status: I64) -> Bool {
+	status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+fun IsRetryableStatus(status: I64) -> Bool {
+	status == 408 || status == 429 || (status >= 500 && status <= 599)
+}
+
+fun FindHeaderLower(headers: Map[String, String], lowerName: String) -> ?String {
+	if let .Some(v) = headers.Get(lowerName) {
+		return .Some(v)
+	}
+	for k in headers.Keys() {
+		if k.ToAsciiLower() == lowerName {
+			return headers.Get(k)
+		}
+	}
+	.None
+}
+
+/// Hardened outbound webhook dispatcher with Standard Webhooks signing, SSRF protection,
+/// redirect re-validation, exponential backoff + jitter, per-endpoint circuit breaker, and DLQ.
+pub struct WebhookDispatcher {
+	cfg: DispatcherConfig
+	guard: SsrfGuard
+	signer: Signer
+	resolver: dyn HostResolver
+	transport: dyn WebhookTransport
+	dlq: ?DlqCallback
+	stateLock: sync.RwLock[DispatcherMutable]
+}
+
+def WebhookDispatcher {
+	/// Builds a validated `WebhookDispatcher`.
+	pub fun New(
+		cfg: DispatcherConfig,
+		signer: Signer,
+		resolver: dyn HostResolver,
+		transport: dyn WebhookTransport,
+		dlq: ?DlqCallback,
+	) -> WebhookDispatcher ! WebhookError {
+		match cfg.retry.Validate() {
+			.Ok(_) => {}
+			.Err(e) => return .Err(WebhookError.New(.InvalidConfig, "invalid retry policy: " + e.ToString()))
+		}
+		match cfg.breaker.Validate() {
+			.Ok(_) => {}
+			.Err(e) => return .Err(WebhookError.New(.InvalidConfig, "invalid breaker options: " + e.ToString()))
+		}
+		let guard = try SsrfGuard.New(cfg.ssrf)
+		let initState = DispatcherMutable{ breakers: [:]; rng: rand.Rng.FromSeed(cfg.rngSeed) }
+		.Ok(WebhookDispatcher{
+			cfg: cfg
+			guard: guard
+			signer: signer
+			resolver: resolver
+			transport: transport
+			dlq: dlq
+			stateLock: sync.RwLock[DispatcherMutable].New(initState)
+		})
+	}
+
+	fun EmitDlq(self, ev: DeadLetterEvent) {
+		if let .Some(cb) = self.dlq {
+			cb(ev)
+		}
+	}
+
+	fun BreakerAllow(self, endpointKey: String, nowMs: I64) -> Bool {
+		var g = self.stateLock.Write()
+		defer {
+			g.Unlock()
+		}
+		let st = g.Get()
+		var core = match st.breakers.Get(endpointKey) {
+			.Some(c) => c
+			.None => match resilience.CircuitBreakerCore.New(self.cfg.breaker) {
+				.Ok(c) => c
+				.Err(_) => return false
+			}
+		}
+		let allowed = core.AllowAt(nowMs)
+		st.breakers.Set(endpointKey, core)
+		allowed
+	}
+
+	fun BreakerRecord(self, endpointKey: String, success: Bool, nowMs: I64) {
+		var g = self.stateLock.Write()
+		defer {
+			g.Unlock()
+		}
+		let st = g.Get()
+		var core = match st.breakers.Get(endpointKey) {
+			.Some(c) => c
+			.None => match resilience.CircuitBreakerCore.New(self.cfg.breaker) {
+				.Ok(c) => c
+				.Err(_) => return
+			}
+		}
+		if success {
+			core.RecordSuccessAt(nowMs)
+		} else {
+			core.RecordFailureAt(nowMs)
+		}
+		st.breakers.Set(endpointKey, core)
+	}
+
+	/// Inspects the current circuit breaker state for `endpointKey` (`"host:port"`) at `nowMs`.
+	pub fun BreakerStateAt(self, endpointKey: String, nowMs: I64) -> resilience.BreakerState {
+		var g = self.stateLock.Write()
+		defer {
+			g.Unlock()
+		}
+		let st = g.Get()
+		match st.breakers.Get(endpointKey) {
+			.Some(c) => {
+				var core = c
+				let state = core.StateAt(nowMs)
+				st.breakers.Set(endpointKey, core)
+				state
+			}
+			.None => .Closed
+		}
+	}
+
+	fun NextRetryDelayMs(self, attempt: I64, elapsedMs: I64) -> ?I64 {
+		var g = self.stateLock.Write()
+		defer {
+			g.Unlock()
+		}
+		let st = g.Get()
+		self.cfg.retry.NextDelayMsWithin(attempt, elapsedMs, var st.rng)
+	}
+
+	/// Executes one signed HTTP attempt while following up to `ssrf.maxRedirects` hops,
+	/// re-running the full SSRF guard on EVERY hop.
+	fun SendOnceWithRedirects(
+		self,
+		initialUrl: String,
+		signed: SignedHeaders,
+		payload: String,
+	) -> struct(TransportResponse, I64) ! WebhookError {
+		var currentUrl = initialUrl
+		var redirects: I64 = 0
+		for {
+			let validated = try self.guard.ValidateUrl(currentUrl, self.resolver)
+			let resolvedIp = if validated.resolvedIps.Len() > 0 {
+				validated.resolvedIps[0].ToString()
+			} else {
+				""
+			}
+			let hdrs = signed.ToHeaderMap()
+			hdrs.Set("content-type", "application/json")
+			hdrs.Set("user-agent", self.cfg.userAgent)
+			let resp = try self.transport.Send(TransportRequest{
+				method: "POST"
+				url: validated.normalizedUrl
+				resolvedIp: resolvedIp
+				headers: hdrs
+				body: payload
+			})
+			if IsRedirectStatus(resp.statusCode) {
+				if redirects >= self.cfg.ssrf.maxRedirects {
+					return .Err(WebhookError.WithStatus(
+						.RedirectBlocked,
+						resp.statusCode,
+						"redirect hop limit (" + self.cfg.ssrf.maxRedirects.ToString() + ") exceeded",
+					))
+				}
+				let loc = match FindHeaderLower(resp.headers, "location") {
+					.Some(l) => l
+					.None => return .Err(WebhookError.WithStatus(.RedirectBlocked, resp.statusCode, "redirect missing Location header"))
+				}
+				currentUrl = try ResolveRedirectLocation(currentUrl, loc)
+				redirects += 1
+				continue
+			}
+			return .Ok(.(resp, redirects))
+		}
+		.Err(WebhookError.New(.DeliveryFailed, "unreachable"))
+	}
+
+	/// Dispatches a signed webhook deterministically at wall-clock `nowSec` and monotonic `nowMs`.
+	pub fun DispatchAt(
+		self,
+		webhookId: String,
+		targetUrl: String,
+		payload: String,
+		nowSec: I64,
+		nowMs: I64,
+	) -> DeliveryReport ! WebhookError {
+		// 1. Pre-validate target URL via SSRF guard before touching circuit breaker or transport.
+		let initialTarget = match self.guard.ValidateUrl(targetUrl, self.resolver) {
+			.Ok(t) => t
+			.Err(e) => {
+				self.EmitDlq(DeadLetterEvent{
+					webhookId: webhookId
+					targetUrl: targetUrl
+					payload: payload
+					attempts: 0
+					lastStatusCode: 0
+					lastError: e.ToString()
+					timestampSec: nowSec
+				})
+				return .Err(e)
+			}
+		}
+		let endpointKey = initialTarget.host + ":" + initialTarget.port.ToString()
+
+		// 2. Sign once using Standard Webhooks 1.0 headers.
+		let signed = try self.signer.Sign(webhookId, nowSec, payload)
+
+		// 3. Check per-endpoint circuit breaker.
+		if !self.BreakerAllow(endpointKey, nowMs) {
+			let err = WebhookError.New(.CircuitOpen, "circuit breaker open for endpoint " + endpointKey)
+			self.EmitDlq(DeadLetterEvent{
+				webhookId: webhookId
+				targetUrl: targetUrl
+				payload: payload
+				attempts: 0
+				lastStatusCode: 0
+				lastError: err.ToString()
+				timestampSec: nowSec
+			})
+			return .Err(err)
+		}
+
+		var attempt: I64 = 1
+		var totalBackoffMs: I64 = 0
+		var lastStatus: I64 = 0
+		var lastErrMsg = ""
+		var totalRedirects: I64 = 0
+
+		for {
+			match self.SendOnceWithRedirects(targetUrl, signed, payload) {
+				.Ok(pair) => {
+					let resp = pair.0
+					totalRedirects = pair.1
+					lastStatus = resp.statusCode
+					if resp.statusCode >= 200 && resp.statusCode < 300 {
+						self.BreakerRecord(endpointKey, true, nowMs + totalBackoffMs)
+						return .Ok(DeliveryReport{
+							webhookId: webhookId
+							delivered: true
+							attempts: attempt
+							finalStatusCode: resp.statusCode
+							totalBackoffMs: totalBackoffMs
+							redirectCount: totalRedirects
+							errorMessage: ""
+						})
+					}
+					lastErrMsg = "receiver returned HTTP " + resp.statusCode.ToString()
+					// Non-retryable 4xx (other than 408/429) fails terminally without tripping retries.
+					if !IsRetryableStatus(resp.statusCode) {
+						self.BreakerRecord(endpointKey, false, nowMs + totalBackoffMs)
+						self.EmitDlq(DeadLetterEvent{
+							webhookId: webhookId
+							targetUrl: targetUrl
+							payload: payload
+							attempts: attempt
+							lastStatusCode: resp.statusCode
+							lastError: lastErrMsg
+							timestampSec: nowSec
+						})
+						return .Ok(DeliveryReport{
+							webhookId: webhookId
+							delivered: false
+							attempts: attempt
+							finalStatusCode: resp.statusCode
+							totalBackoffMs: totalBackoffMs
+							redirectCount: totalRedirects
+							errorMessage: lastErrMsg
+						})
+					}
+				}
+				.Err(e) => {
+					lastErrMsg = e.ToString()
+					// Never retry SSRF/redirect blocks!
+					if e.kind == .SsrfBlocked || e.kind == .RedirectBlocked || e.kind == .InvalidUrl {
+						self.BreakerRecord(endpointKey, false, nowMs + totalBackoffMs)
+						self.EmitDlq(DeadLetterEvent{
+							webhookId: webhookId
+							targetUrl: targetUrl
+							payload: payload
+							attempts: attempt
+							lastStatusCode: e.statusCode
+							lastError: lastErrMsg
+							timestampSec: nowSec
+						})
+						return .Err(e)
+					}
+				}
+			}
+
+			// Retryable failure: consult Resilience RetryPolicy.
+			if !self.cfg.retry.ShouldRetry(attempt, totalBackoffMs) {
+				self.BreakerRecord(endpointKey, false, nowMs + totalBackoffMs)
+				self.EmitDlq(DeadLetterEvent{
+					webhookId: webhookId
+					targetUrl: targetUrl
+					payload: payload
+					attempts: attempt
+					lastStatusCode: lastStatus
+					lastError: lastErrMsg
+					timestampSec: nowSec
+				})
+				return .Ok(DeliveryReport{
+					webhookId: webhookId
+					delivered: false
+					attempts: attempt
+					finalStatusCode: lastStatus
+					totalBackoffMs: totalBackoffMs
+					redirectCount: totalRedirects
+					errorMessage: lastErrMsg
+				})
+			}
+			let delayMs = match self.NextRetryDelayMs(attempt, totalBackoffMs) {
+				.Some(d) => d
+				.None => {
+					self.BreakerRecord(endpointKey, false, nowMs + totalBackoffMs)
+					self.EmitDlq(DeadLetterEvent{
+						webhookId: webhookId
+						targetUrl: targetUrl
+						payload: payload
+						attempts: attempt
+						lastStatusCode: lastStatus
+						lastError: lastErrMsg
+						timestampSec: nowSec
+					})
+					return .Ok(DeliveryReport{
+						webhookId: webhookId
+						delivered: false
+						attempts: attempt
+						finalStatusCode: lastStatus
+						totalBackoffMs: totalBackoffMs
+						redirectCount: totalRedirects
+						errorMessage: lastErrMsg
+					})
+				}
+			}
+			totalBackoffMs += delayMs
+			if self.cfg.sleepOnRetry && delayMs > 0 {
+				SleepBackoffMs(delayMs)
+			}
+			attempt += 1
+		}
+		.Err(WebhookError.New(.DeliveryFailed, "unreachable"))
+	}
+}

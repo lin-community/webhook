@@ -1,0 +1,289 @@
+//! Svix / Standard Webhooks 1.0 compatible HMAC-SHA256 signing and constant-time verification.
+
+import std.crypto
+import std.encoding
+import std.strings
+
+/// Canonical Standard Webhooks header names.
+pub const HEADER_WEBHOOK_ID: String = "webhook-id"
+pub const HEADER_WEBHOOK_TIMESTAMP: String = "webhook-timestamp"
+pub const HEADER_WEBHOOK_SIGNATURE: String = "webhook-signature"
+
+/// Standard Webhooks secret prefix (`whsec_<base64>`).
+pub const SECRET_PREFIX: String = "whsec_"
+
+/// Default replay protection window in seconds (5 minutes).
+pub const DEFAULT_TOLERANCE_SEC: I64 = 300
+
+/// Validated binary signing secret for Standard Webhooks (`whsec_<base64>` or raw bytes).
+pub struct WebhookSecret {
+	key: List[U8]
+}
+
+def WebhookSecret {
+	/// Parses a Standard Webhooks secret (`whsec_<base64>`) or raw base64 secret string.
+	pub fun Parse(raw: String) -> WebhookSecret ! WebhookError {
+		let trimmed = raw.Trim()
+		if trimmed.Len() == 0 {
+			return .Err(WebhookError.New(.InvalidSecret, "webhook secret must not be empty"))
+		}
+		let b64Part = if trimmed.StartsWith(SECRET_PREFIX) {
+			trimmed.Slice(SECRET_PREFIX.Len(), trimmed.Len())
+		} else {
+			trimmed
+		}
+		if b64Part.Len() == 0 {
+			return .Err(WebhookError.New(.InvalidSecret, "webhook secret payload after whsec_ is empty"))
+		}
+		let decoded = match encoding.Base64Decode(b64Part) {
+			.Ok(bytes) => bytes
+			.Err(e) => return .Err(WebhookError.New(.InvalidSecret, "invalid base64 in webhook secret: " + e.ToString()))
+		}
+		if decoded.Len() == 0 {
+			return .Err(WebhookError.New(.InvalidSecret, "decoded webhook secret is empty"))
+		}
+		.Ok(WebhookSecret{ key: decoded })
+	}
+
+	/// Constructs a `WebhookSecret` directly from raw secret key bytes.
+	pub fun FromRaw(bytes: Slice[U8]) -> WebhookSecret ! WebhookError {
+		if bytes.Len() == 0 {
+			return .Err(WebhookError.New(.InvalidSecret, "raw webhook secret must not be empty"))
+		}
+		let copy: List[U8] = []
+		var i = 0
+		for i < bytes.Len() {
+			copy.Push(bytes[i])
+			i += 1
+		}
+		.Ok(WebhookSecret{ key: copy })
+	}
+
+	/// Encodes this secret in canonical `whsec_<base64>` format.
+	pub fun ToWhsecString(self) -> String {
+		SECRET_PREFIX + encoding.Base64Encode(self.key.AsSlice())
+	}
+
+	/// Returns the decoded key length in bytes.
+	pub fun KeyLen(self) -> I64 {
+		self.key.Len()
+	}
+}
+
+/// Signed Standard Webhooks headers emitted by `Signer`.
+pub struct SignedHeaders {
+	pub webhookId: String
+	pub webhookTimestamp: String
+	pub webhookSignature: String
+}
+
+def SignedHeaders {
+	/// Converts signed headers to a lowercase HTTP header map.
+	pub fun ToHeaderMap(self) -> Map[String, String] {
+		let m: Map[String, String] = [:]
+		m.Set(HEADER_WEBHOOK_ID, self.webhookId)
+		m.Set(HEADER_WEBHOOK_TIMESTAMP, self.webhookTimestamp)
+		m.Set(HEADER_WEBHOOK_SIGNATURE, self.webhookSignature)
+		m
+	}
+}
+
+/// Result of a verified incoming Standard Webhook.
+pub struct VerifiedWebhook {
+	pub webhookId: String
+	pub timestampSec: I64
+	pub matchedSecretIndex: I64
+}
+
+fun ParseStrictTimestampSec(s: String) -> ?I64 {
+	let trimmed = s.Trim()
+	if trimmed.Len() == 0 || trimmed.Len() > 18 {
+		return .None
+	}
+	var acc: I64 = 0
+	var i = 0
+	for i < trimmed.Len() {
+		let b = trimmed.ByteAt(i)
+		if b < b'0' || b > b'9' {
+			return .None
+		}
+		acc = acc * 10 + (b - b'0') as I64
+		i += 1
+	}
+	.Some(acc)
+}
+
+fun ComputeV1Signature(secret: WebhookSecret, webhookId: String, timestampStr: String, payload: String) -> String {
+	let signedContent = webhookId + "." + timestampStr + "." + payload
+	let mac = crypto.HmacSha256(secret.key.AsSlice(), signedContent.Bytes())
+	let macBytes: List[U8] = []
+	var i = 0
+	for i < 32 {
+		macBytes.Push(mac[i])
+		i += 1
+	}
+	"v1," + encoding.Base64Encode(macBytes.AsSlice())
+}
+
+fun LookupHeaderCaseInsensitive(headers: Map[String, String], targetLower: String) -> ?String {
+	if let .Some(v) = headers.Get(targetLower) {
+		return .Some(v)
+	}
+	let keys = headers.Keys()
+	for k in keys {
+		if k.ToAsciiLower() == targetLower {
+			return headers.Get(k)
+		}
+	}
+	.None
+}
+
+/// Outbound Standard Webhooks signer supporting single or multi-secret rotation.
+pub struct Signer {
+	secrets: List[WebhookSecret]
+}
+
+def Signer {
+	/// Creates a signer with a single `whsec_...` (or base64) secret.
+	pub fun FromSecretString(secretStr: String) -> Signer ! WebhookError {
+		let sec = try WebhookSecret.Parse(secretStr)
+		.Ok(Signer{ secrets: [sec] })
+	}
+
+	/// Creates a signer with one or more active secrets (emits space-delimited `v1,...` signatures during rotation).
+	pub fun FromSecrets(secrets: List[WebhookSecret]) -> Signer ! WebhookError {
+		if secrets.Len() == 0 {
+			return .Err(WebhookError.New(.InvalidSecret, "at least one signing secret is required"))
+		}
+		.Ok(Signer{ secrets: secrets })
+	}
+
+	/// Signs `(webhookId, timestampSec, payload)` according to Standard Webhooks 1.0 (`v1,<b64-hmac-sha256>`).
+	pub fun Sign(self, webhookId: String, timestampSec: I64, payload: String) -> SignedHeaders ! WebhookError {
+		if webhookId.Trim().Len() == 0 {
+			return .Err(WebhookError.New(.InvalidHeader, "webhook-id must not be empty"))
+		}
+		if timestampSec < 0 {
+			return .Err(WebhookError.New(.InvalidTimestamp, "webhook-timestamp must be non-negative"))
+		}
+		let tsStr = timestampSec.ToString()
+		let sb = StringBuilder.New()
+		var i = 0
+		for i < self.secrets.Len() {
+			if i > 0 {
+				sb.AppendByte(b' ')
+			}
+			sb.Append(ComputeV1Signature(self.secrets[i], webhookId, tsStr, payload))
+			i += 1
+		}
+		.Ok(SignedHeaders{
+			webhookId: webhookId
+			webhookTimestamp: tsStr
+			webhookSignature: sb.Build()
+		})
+	}
+}
+
+/// Inbound Standard Webhooks verifier with replay tolerance window, multi-secret rotation,
+/// and constant-time MAC comparison.
+pub struct Verifier {
+	secrets: List[WebhookSecret]
+	toleranceSec: I64
+}
+
+def Verifier {
+	/// Creates a verifier with a single secret and default 300-second replay tolerance.
+	pub fun FromSecretString(secretStr: String) -> Verifier ! WebhookError {
+		let sec = try WebhookSecret.Parse(secretStr)
+		.Ok(Verifier{ secrets: [sec]; toleranceSec: DEFAULT_TOLERANCE_SEC })
+	}
+
+	/// Creates a verifier accepting any of `secrets` (zero-downtime secret rotation) with explicit `toleranceSec`.
+	pub fun FromSecrets(secrets: List[WebhookSecret], toleranceSec: I64) -> Verifier ! WebhookError {
+		if secrets.Len() == 0 {
+			return .Err(WebhookError.New(.InvalidSecret, "at least one verification secret is required"))
+		}
+		if toleranceSec < 0 {
+			return .Err(WebhookError.New(.InvalidConfig, "toleranceSec must be >= 0"))
+		}
+		.Ok(Verifier{ secrets: secrets; toleranceSec: toleranceSec })
+	}
+
+	/// Verifies Standard Webhooks headers and payload against active secrets at `nowSec`.
+	pub fun Verify(self, headers: Map[String, String], payload: String, nowSec: I64) -> VerifiedWebhook ! WebhookError {
+		let webhookId = match LookupHeaderCaseInsensitive(headers, HEADER_WEBHOOK_ID) {
+			.Some(v) => v.Trim()
+			.None => return .Err(WebhookError.New(.InvalidHeader, "missing webhook-id header"))
+		}
+		if webhookId.Len() == 0 {
+			return .Err(WebhookError.New(.InvalidHeader, "empty webhook-id header"))
+		}
+		let tsStr = match LookupHeaderCaseInsensitive(headers, HEADER_WEBHOOK_TIMESTAMP) {
+			.Some(v) => v.Trim()
+			.None => return .Err(WebhookError.New(.InvalidHeader, "missing webhook-timestamp header"))
+		}
+		let sigHeader = match LookupHeaderCaseInsensitive(headers, HEADER_WEBHOOK_SIGNATURE) {
+			.Some(v) => v.Trim()
+			.None => return .Err(WebhookError.New(.InvalidHeader, "missing webhook-signature header"))
+		}
+		if sigHeader.Len() == 0 {
+			return .Err(WebhookError.New(.InvalidHeader, "empty webhook-signature header"))
+		}
+		let tsSec = match ParseStrictTimestampSec(tsStr) {
+			.Some(v) => v
+			.None => return .Err(WebhookError.New(.InvalidTimestamp, "invalid webhook-timestamp: " + tsStr))
+		}
+		let diff = if nowSec >= tsSec {
+			nowSec - tsSec
+		} else {
+			tsSec - nowSec
+		}
+		if diff > self.toleranceSec {
+			return .Err(WebhookError.New(
+				.TimestampOutOfTolerance,
+				"webhook timestamp delta " + diff.ToString() + "s exceeds tolerance " +
+					self.toleranceSec.ToString() + "s",
+			))
+		}
+
+		// Parse space-delimited `<version>,<signature>` tokens.
+		let tokens = sigHeader.Split(" ")
+		let candidates: List[String] = []
+		for tok in tokens {
+			let t = tok.Trim()
+			if t.Len() == 0 {
+				continue
+			}
+			if t.StartsWith("v1,") && t.Len() > 3 {
+				candidates.Push(t)
+			}
+		}
+		if candidates.Len() == 0 {
+			return .Err(WebhookError.New(.SignatureMismatch, "no v1 signature found in webhook-signature header"))
+		}
+
+		// Check every secret against every v1 candidate using constant-time byte comparison.
+		var matchedIdx: I64 = -1
+		var sIdx = 0
+		for sIdx < self.secrets.Len() {
+			let expected = ComputeV1Signature(self.secrets[sIdx], webhookId, tsStr, payload)
+			let expBytes = expected.Bytes()
+			for cand in candidates {
+				if crypto.ConstantTimeEq(expBytes, cand.Bytes()) {
+					if matchedIdx < 0 {
+						matchedIdx = sIdx
+					}
+				}
+			}
+			sIdx += 1
+		}
+		if matchedIdx < 0 {
+			return .Err(WebhookError.New(.SignatureMismatch, "webhook signature verification failed"))
+		}
+		.Ok(VerifiedWebhook{
+			webhookId: webhookId
+			timestampSec: tsSec
+			matchedSecretIndex: matchedIdx
+		})
+	}
+}

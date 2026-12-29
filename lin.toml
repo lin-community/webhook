@@ -1,0 +1,13 @@
+[package]
+name = "webhook"
+version = "0.1.0"
+lin = ">=0.22.0"
+entry = "src"
+description = "Pure-Lin Standard Webhooks / Svix compatible signing & verification and outbound webhook dispatcher with fail-closed SSRF protection, exponential backoff + jitter, circuit breaker, and DLQ callbacks."
+description_zh = "纯 Lin Standard Webhooks / Svix 兼容签名验签与出站分发库：支持多密钥轮换与重放窗口、基于 ip-trie + url 的 fail-closed SSRF 防线（含重定向重校验）、指数退避与抖动、熔断器及死信队列回调。"
+license = "Apache-2.0"
+
+[dependencies]
+ip_trie = { pkg = "lin-community/ip-trie", version = ">=0.1.1" }
+url = { pkg = "lin-community/url", version = ">=0.2.1" }
+resilience = { pkg = "lin-community/resilience", version = ">=0.1.3" }

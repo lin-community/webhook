@@ -1,0 +1,75 @@
+//! Micro-benchmarks for `webhook` Standard Webhooks signing, verification, and SSRF validation.
+
+@file:When(BuildTarget.IS_TEST)
+
+import ip_trie
+import std.testing
+
+@Bench
+fun BenchWebhookSignV1(b: ^testing.Bench) {
+	let signer = match Signer.FromSecretString("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw") {
+		.Ok(s) => s
+		.Err(_) => return
+	}
+	let payload = #"{"event":"payment.succeeded","id":"pay_1234567890","amount":19900,"currency":"USD"}"#
+	b.Iter { =>
+		let sig = match signer.Sign("msg_bench_01", 1700000000, payload) {
+			.Ok(h) => h.webhookSignature.Len()
+			.Err(_) => 0
+		}
+		b.Keep(sig)
+	}
+}
+
+@Bench
+fun BenchWebhookVerifyDualSecret(b: ^testing.Bench) {
+	let s1 = match WebhookSecret.Parse("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw") {
+		.Ok(s) => s
+		.Err(_) => return
+	}
+	let s2 = match WebhookSecret.Parse("whsec_c2VjcmV0X2tleV92Ml9yb3RhdGlvbl90ZXN0MTIzNDU=") {
+		.Ok(s) => s
+		.Err(_) => return
+	}
+	let signer = match Signer.FromSecrets([s1, s2]) {
+		.Ok(s) => s
+		.Err(_) => return
+	}
+	let verifier = match Verifier.FromSecrets([s2, s1], 300) {
+		.Ok(v) => v
+		.Err(_) => return
+	}
+	let payload = #"{"event":"payment.succeeded","id":"pay_1234567890","amount":19900,"currency":"USD"}"#
+	let signed = match signer.Sign("msg_bench_01", 1700000000, payload) {
+		.Ok(h) => h
+		.Err(_) => return
+	}
+	let headers = signed.ToHeaderMap()
+	b.Iter { =>
+		let ok = match verifier.Verify(headers, payload, 1700000010) {
+			.Ok(v) => v.matchedSecretIndex
+			.Err(_) => -1
+		}
+		b.Keep(ok)
+	}
+}
+
+@Bench
+fun BenchWebhookSsrfValidatePublicUrl(b: ^testing.Bench) {
+	let guard = match SsrfGuard.New(SsrfPolicy.Strict()) {
+		.Ok(g) => g
+		.Err(_) => return
+	}
+	let pubIp = match ip_trie.IpAddr.Parse("93.184.216.34") {
+		.Ok(ip) => ip
+		.Err(_) => return
+	}
+	let resolver = StaticHostResolver.New().AddRecord("hooks.example.com", [pubIp])
+	b.Iter { =>
+		let port = match guard.ValidateUrl("https://hooks.example.com/v1/webhook", resolver) {
+			.Ok(t) => t.port
+			.Err(_) => 0
+		}
+		b.Keep(port)
+	}
+}
