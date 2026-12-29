@@ -32,7 +32,7 @@ def StaticHostResolver {
 
 def StaticHostResolver: HostResolver {
 	pub fun ResolveHost(self, host: String) -> List[ip_trie.IpAddr] ! WebhookError {
-		let key = host.ToAsciiLower()
+		let key = ToAsciiLowerFast(host)
 		match self.records.Get(key) {
 			.Some(ips) => .Ok(ips)
 			.None => .Err(WebhookError.New(.SsrfBlocked, "DNS resolution failed for host: " + host))
@@ -78,16 +78,41 @@ const DEFAULT_BLOCKED_CIDRS: Slice[String] = [
 	"2001:db8::/32", "fc00::/7", "fe80::/10", "ff00::/8", "64:ff9b::/96", "64:ff9b:1::/48",
 ]
 
-fun IsAllDigitsOrHexPrefix(s: String) -> Bool {
-	if s.Len() == 0 {
+@NoGC
+@Inline
+fun HasUpperAscii(s: String) -> Bool {
+	let n = s.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b >= b'A' && b <= b'Z' {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+@Inline
+fun ToAsciiLowerFast(s: String) -> String {
+	if !HasUpperAscii(s) {
+		return s
+	}
+	s.ToAsciiLower()
+}
+
+@NoGC
+fun IsAllDigitsOrHexPrefixRange(s: String, start: I64, end: I64) -> Bool {
+	let len = end - start
+	if len <= 0 {
 		return false
 	}
-	if s.StartsWith("0x") || s.StartsWith("0X") {
-		if s.Len() <= 2 {
+	if len >= 2 && s.ByteAt(start) == b'0' && (s.ByteAt(start + 1) == b'x' || s.ByteAt(start + 1) == b'X') {
+		if len <= 2 {
 			return false
 		}
-		var i = 2
-		for i < s.Len() {
+		var i = start + 2
+		for i < end {
 			let b = s.ByteAt(i)
 			let ok = (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F')
 			if !ok {
@@ -97,8 +122,8 @@ fun IsAllDigitsOrHexPrefix(s: String) -> Bool {
 		}
 		return true
 	}
-	var i = 0
-	for i < s.Len() {
+	var i = start
+	for i < end {
 		let b = s.ByteAt(i)
 		if b < b'0' || b > b'9' {
 			return false
@@ -109,28 +134,64 @@ fun IsAllDigitsOrHexPrefix(s: String) -> Bool {
 }
 
 /// Detects obfuscated numeric IPv4 representations such as `2130706433`, `0x7f000001`, `0177.0.0.1`, `127.1`.
+@NoGC
 fun LooksLikeObfuscatedNumericIp(host: String) -> Bool {
-	if IsAllDigitsOrHexPrefix(host) {
+	let n = host.Len()
+	if n == 0 {
+		return false
+	}
+	let b0 = host.ByteAt(0)
+	if b0 < b'0' || b0 > b'9' {
+		return false
+	}
+	if IsAllDigitsOrHexPrefixRange(host, 0, n) {
 		return true
 	}
-	let parts = host.Split(".")
-	if parts.Len() >= 2 && parts.Len() <= 4 {
-		var allNumeric = true
-		var hasObfuscation = false
-		for p in parts {
-			if p.Len() == 0 || !IsAllDigitsOrHexPrefix(p) {
-				allNumeric = false
-				break
+	var segCount: I64 = 0
+	var hasObfuscation = false
+	var start: I64 = 0
+	var i: I64 = 0
+	for i <= n {
+		if i == n || host.ByteAt(i) == b'.' {
+			let segLen = i - start
+			if segLen == 0 || !IsAllDigitsOrHexPrefixRange(host, start, i) {
+				return false
 			}
-			if p.StartsWith("0x") || p.StartsWith("0X") || (p.Len() > 1 && p.ByteAt(0) == b'0') {
+			segCount += 1
+			if segCount > 4 {
+				return false
+			}
+			if segLen >= 2 && host.ByteAt(start) == b'0' {
 				hasObfuscation = true
 			}
+			start = i + 1
 		}
-		if allNumeric && (parts.Len() < 4 || hasObfuscation) {
+		i += 1
+	}
+	segCount >= 2 && (segCount < 4 || hasObfuscation)
+}
+
+@NoGC
+fun CouldBeIpLiteral(host: String) -> Bool {
+	let n = host.Len()
+	if n == 0 {
+		return false
+	}
+	let b0 = host.ByteAt(0)
+	let startsDigit = b0 >= b'0' && b0 <= b'9'
+	var hasDot = false
+	var i: I64 = 0
+	for i < n {
+		let b = host.ByteAt(i)
+		if b == b':' {
 			return true
 		}
+		if b == b'.' {
+			hasDot = true
+		}
+		i += 1
 	}
-	false
+	startsDigit && hasDot
 }
 
 fun ParsePortNumber(portStr: String, scheme: String) -> I64 ! WebhookError {
@@ -266,14 +327,14 @@ def SsrfGuard {
 		if HasControlOrCrLf(rawUrl) {
 			return .Err(WebhookError.New(.InvalidUrl, "target URL contains CRLF or control characters"))
 		}
-		if rawUrl.Trim().Len() == 0 {
+		if !HasNonWhitespace(rawUrl) {
 			return .Err(WebhookError.New(.InvalidUrl, "target URL is empty"))
 		}
 		let parsed = match url.Parse(rawUrl) {
 			.Ok(u) => u
 			.Err(e) => return .Err(WebhookError.New(.InvalidUrl, "malformed URL: " + e.ToString()))
 		}
-		let scheme = parsed.scheme.ToAsciiLower()
+		let scheme = ToAsciiLowerFast(parsed.scheme)
 		if scheme != "https" && !(scheme == "http" && self.policy.allowHttp) {
 			return .Err(WebhookError.New(.SsrfBlocked, "disallowed URL scheme: '" + scheme + "'"))
 		}
@@ -290,10 +351,10 @@ def SsrfGuard {
 
 		let rawHost = parsed.host
 		// Explicitly reject trailing-dot hostnames (e.g. `localhost.`, `169.254.169.254.`, `metadata.google.internal.`).
-		if rawHost.EndsWith(".") {
+		if rawHost.ByteAt(rawHost.Len() - 1) == b'.' {
 			return .Err(WebhookError.New(.SsrfBlocked, "trailing-dot hostnames are blocked: " + rawHost))
 		}
-		let hostLower = StripIpv6Brackets(rawHost).ToAsciiLower()
+		let hostLower = ToAsciiLowerFast(StripIpv6Brackets(rawHost))
 		if hostLower.Len() == 0 {
 			return .Err(WebhookError.New(.InvalidUrl, "empty host"))
 		}
@@ -326,15 +387,17 @@ def SsrfGuard {
 		}
 
 		// Direct IP literal check (IPv4, IPv6, IPv4-mapped IPv6).
-		if let .Ok(ipLiteral) = ip_trie.IpAddr.Parse(hostLower) {
-			try self.CheckIp(ipLiteral)
-			return .Ok(ValidatedTarget{
-				normalizedUrl: rawUrl
-				scheme: scheme
-				host: hostLower
-				port: port
-				resolvedIps: [ipLiteral]
-			})
+		if CouldBeIpLiteral(hostLower) {
+			if let .Ok(ipLiteral) = ip_trie.IpAddr.Parse(hostLower) {
+				try self.CheckIp(ipLiteral)
+				return .Ok(ValidatedTarget{
+					normalizedUrl: rawUrl
+					scheme: scheme
+					host: hostLower
+					port: port
+					resolvedIps: [ipLiteral]
+				})
+			}
 		}
 
 		// Reject single-label non-FQDN hostnames (fail-closed against internal service discovery names like `redis`, `db`).

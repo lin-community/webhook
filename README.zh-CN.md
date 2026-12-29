@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-纯 Lin **Standard Webhooks / Svix** 兼容签名验签库（`v0.1.0`，`Lin >= 0.22.0`）与加固的出站 Webhook 分发器，内置 fail-closed SSRF 防线。
+纯 Lin **Standard Webhooks / Svix** 兼容签名验签库（`v0.1.2`，`Lin >= 0.22.0`）与加固的出站 Webhook 分发器，内置 fail-closed SSRF 防线。
 
 ## 核心特性
 
@@ -27,7 +27,7 @@
 
 ```toml
 [dependencies]
-"lin-community/webhook" = ">=0.1.0"
+"lin-community/webhook" = ">=0.1.2"
 ```
 
 ## 快速上手
@@ -51,13 +51,13 @@ let resolver = webhook.StaticHostResolver.New()
 
 ## 基准测试
 
-在 `Lin 0.22.0-dev` 快照（native，commit `0f19f49`）上实测：
+在 Apple Silicon（`aarch64-macos`，`Lin 0.22.0-rc.1`）上使用 `lin bench . --samples 5 --time 200ms` 实测：
 
-| 基准项 | 耗时 |
-| --- | --- |
-| `BenchWebhookSignV1` | `2.4 us` |
-| `BenchWebhookVerifyDualSecret` | `5.5 us` |
-| `BenchWebhookSsrfValidatePublicUrl` | `1.7 us` |
+| 基准项 | `0.1.1` 基线 | `0.1.2` 优化后 | 加速比 | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BenchWebhookVerifyDualSecret` | `3.8 us` (`800 B / 16a`) | `1.9 us` | `2.00x` | `0 B` | `0` |
+| `BenchWebhookSsrfValidatePublicUrl` | `1.7 us` (`179 B / 4a`) | `940.7 ns` | `1.81x` | `15 B` | `1` |
+| `BenchWebhookSignV1` | `1.4 us` (`370 B / 8a`) | `776.7 ns` | `1.80x` | `63 B` | `2` |
 
 ## 跨目标支持与说明
 

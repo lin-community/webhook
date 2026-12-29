@@ -562,3 +562,65 @@ fun TestStandardWebhooks10GoldenVectorTortureAndVolatileZeroize(t: ^testing.Test
 		.Err(e) => t.Equal(e.kind.ToString(), "SignatureMismatch")
 	}
 }
+
+@Test
+fun TestLargePayloadHeapPathAndCaseInsensitiveHeaders(t: ^testing.Test) {
+	let s1 = match WebhookSecret.Parse("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let s2 = match WebhookSecret.Parse("whsec_c2VjcmV0X2tleV92Ml9yb3RhdGlvbl90ZXN0MTIzNDU=") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let signer = match Signer.FromSecrets([s1, s2]) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let verifier = match Verifier.FromSecrets([s2], 300) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	// > 512 bytes forces heap signed-content path on both Sign and Verify.
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < 60 {
+		sb.Append(#"{"chunk":1234567890},"#)
+		i += 1
+	}
+	let largePayload = sb.Build()
+	t.Assert(largePayload.Len() > 512, "payload must exceed stack threshold")
+	let signed = match signer.Sign("msg_large_heap_01", 1700000000, largePayload) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	// Verify with mixed-case HTTP header names and padded whitespace.
+	let hdrs: Map[String, String] = [
+		"Webhook-Id": "  " + signed.webhookId + "  ",
+		"WEBHOOK-TIMESTAMP": " " + signed.webhookTimestamp + " ",
+		"Webhook-Signature": "  " + signed.webhookSignature + "  ",
+	]
+	match verifier.Verify(hdrs, largePayload, 1700000050) {
+		.Ok(v) => {
+			t.Equal(v.webhookId, "msg_large_heap_01")
+			t.Equal(v.timestampSec, 1700000000 as I64)
+			t.Equal(v.matchedSecretIndex, 0 as I64)
+		}
+		.Err(e) => t.Fail("large payload dual-secret verification failed: " + e.ToString())
+	}
+}

@@ -2,6 +2,7 @@
 
 import std.crypto
 import std.encoding
+import std.hash
 import std.strings
 
 /// Canonical Standard Webhooks header names.
@@ -15,9 +16,59 @@ pub const SECRET_PREFIX: String = "whsec_"
 /// Default replay protection window in seconds (5 minutes).
 pub const DEFAULT_TOLERANCE_SEC: I64 = 300
 
+const DOT_STR: String = "."
+
+const B64_STD_STR: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+struct HmacPrecomputed {
+	innerBase: hash.Sha256Hasher
+	outerBase: hash.Sha256Hasher
+}
+
+@NoGC
+fun BuildHmacSha256States(key: Slice[U8]) -> struct(hash.Sha256Hasher, hash.Sha256Hasher) {
+	var keyBlock = Array[U8, 64].Zero()
+	if key.Len() > 64 {
+		let hk = crypto.Sha256(key)
+		var i: I64 = 0
+		for i < 32 {
+			keyBlock[i] = hk[i]
+			i += 1
+		}
+	} else {
+		var i: I64 = 0
+		for i < key.Len() {
+			keyBlock[i] = key[i]
+			i += 1
+		}
+	}
+	var ipad = Array[U8, 64].Zero()
+	var opad = Array[U8, 64].Zero()
+	var i: I64 = 0
+	for i < 64 {
+		ipad[i] = keyBlock[i] ^ 0x36u8
+		opad[i] = keyBlock[i] ^ 0x5cu8
+		i += 1
+	}
+	var inner = hash.Sha256Hasher.New()
+	inner.Update(ipad.AsSlice())
+	var outer = hash.Sha256Hasher.New()
+	outer.Update(opad.AsSlice())
+	crypto.Zeroize(keyBlock.AsSlice())
+	crypto.Zeroize(ipad.AsSlice())
+	crypto.Zeroize(opad.AsSlice())
+	.(inner, outer)
+}
+
+fun NewHmacPrecomputed(key: Slice[U8]) -> ^HmacPrecomputed {
+	let states = BuildHmacSha256States(key)
+	box HmacPrecomputed{ innerBase: states.0; outerBase: states.1 }
+}
+
 /// Validated binary signing secret for Standard Webhooks (`whsec_<base64>` or raw bytes).
 pub struct WebhookSecret {
 	key: List[U8]
+	hmac: ?^HmacPrecomputed = .None
 }
 
 def WebhookSecret {
@@ -42,7 +93,7 @@ def WebhookSecret {
 		if decoded.Len() == 0 {
 			return .Err(WebhookError.New(.InvalidSecret, "decoded webhook secret is empty"))
 		}
-		.Ok(WebhookSecret{ key: decoded })
+		.Ok(WebhookSecret{ key: decoded; hmac: .Some(NewHmacPrecomputed(decoded.AsSlice())) })
 	}
 
 	/// Constructs a `WebhookSecret` directly from raw secret key bytes.
@@ -50,13 +101,9 @@ def WebhookSecret {
 		if bytes.Len() == 0 {
 			return .Err(WebhookError.New(.InvalidSecret, "raw webhook secret must not be empty"))
 		}
-		let copy: List[U8] = []
-		var i = 0
-		for i < bytes.Len() {
-			copy.Push(bytes[i])
-			i += 1
-		}
-		.Ok(WebhookSecret{ key: copy })
+		let copy = List[U8].WithCapacity(bytes.Len())
+		copy.AppendSlice(bytes)
+		.Ok(WebhookSecret{ key: copy; hmac: .Some(NewHmacPrecomputed(copy.AsSlice())) })
 	}
 
 	/// Encodes this secret in canonical `whsec_<base64>` format.
@@ -69,9 +116,17 @@ def WebhookSecret {
 		self.key.Len()
 	}
 
-	/// Volatile-zeroizes the raw HMAC secret key bytes in memory.
+	/// Volatile-zeroizes the raw HMAC secret key bytes and precomputed SHA-256 key states in memory.
 	pub fun Zeroize(var self) {
 		crypto.Zeroize(self.key.AsSlice())
+		let states = BuildHmacSha256States(self.key.AsSlice())
+		match self.hmac {
+			.Some(p) => {
+				(*p).innerBase = states.0
+				(*p).outerBase = states.1
+			}
+			.None => {}
+		}
 	}
 }
 
@@ -100,9 +155,44 @@ pub struct VerifiedWebhook {
 	pub matchedSecretIndex: I64
 }
 
-fun HasControlOrCrLf(s: String) -> Bool {
+@NoGC
+@Inline
+fun IsAsciiWhitespace(b: U8) -> Bool {
+	b == b' ' || (b >= 9u8 && b <= 13u8)
+}
+
+@NoGC
+@Inline
+fun HasNonWhitespace(s: String) -> Bool {
+	let n = s.Len()
 	var i: I64 = 0
-	for i < s.Len() {
+	for i < n {
+		if !IsAsciiWhitespace(s.ByteAt(i)) {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+@Inline
+fun TrimAsciiFast(s: String) -> String {
+	let n = s.Len()
+	if n == 0 {
+		return s
+	}
+	if !IsAsciiWhitespace(s.ByteAt(0)) && !IsAsciiWhitespace(s.ByteAt(n - 1)) {
+		return s
+	}
+	s.Trim()
+}
+
+@NoGC
+@Inline
+fun HasControlOrCrLf(s: String) -> Bool {
+	let n = s.Len()
+	var i: I64 = 0
+	for i < n {
 		let b = s.ByteAt(i)
 		if b < 0x20u8 || b == 0x7Fu8 {
 			return true
@@ -112,18 +202,28 @@ fun HasControlOrCrLf(s: String) -> Bool {
 	false
 }
 
+@NoGC
 fun ParseStrictTimestampSec(s: String) -> ?I64 {
 	if HasControlOrCrLf(s) {
 		return .None
 	}
-	let trimmed = s.Trim()
-	if trimmed.Len() == 0 || trimmed.Len() > 18 {
+	let n = s.Len()
+	var start: I64 = 0
+	var end: I64 = n
+	for start < end && IsAsciiWhitespace(s.ByteAt(start)) {
+		start += 1
+	}
+	for end > start && IsAsciiWhitespace(s.ByteAt(end - 1)) {
+		end -= 1
+	}
+	let len = end - start
+	if len == 0 || len > 18 {
 		return .None
 	}
 	var acc: I64 = 0
-	var i = 0
-	for i < trimmed.Len() {
-		let b = trimmed.ByteAt(i)
+	var i = start
+	for i < end {
+		let b = s.ByteAt(i)
 		if b < b'0' || b > b'9' {
 			return .None
 		}
@@ -133,22 +233,117 @@ fun ParseStrictTimestampSec(s: String) -> ?I64 {
 	.Some(acc)
 }
 
-fun ComputeV1Signature(secret: WebhookSecret, webhookId: String, timestampStr: String, payload: String) -> String {
-	let signedContent = webhookId + "." + timestampStr + "." + payload
-	let mac = crypto.HmacSha256(secret.key.AsSlice(), signedContent.Bytes())
-	let encoded = encoding.Base64Encode(mac.AsSlice())
+@NoGC
+fun EncodeV1MacInto47(mac: Slice[U8], var out: Array[U8, 47]) {
+	let b64 = B64_STD_STR.Bytes()
+	out[0] = b'v'
+	out[1] = b'1'
+	out[2] = b','
+	var inIdx: I64 = 0
+	var outIdx: I64 = 3
+	// 10 full 3-byte triplets = 30 bytes -> 40 base64 chars
+	for inIdx < 30 {
+		let b0 = mac[inIdx] as U32
+		let b1 = mac[inIdx + 1] as U32
+		let b2 = mac[inIdx + 2] as U32
+		let triple = (b0 << 16u32) | (b1 << 8u32) | b2
+		out[outIdx] = b64[((triple >> 18u32) & 0x3Fu32) as I64]
+		out[outIdx + 1] = b64[((triple >> 12u32) & 0x3Fu32) as I64]
+		out[outIdx + 2] = b64[((triple >> 6u32) & 0x3Fu32) as I64]
+		out[outIdx + 3] = b64[(triple & 0x3Fu32) as I64]
+		inIdx += 3
+		outIdx += 4
+	}
+	// Final 2 bytes (indices 30, 31) -> 3 base64 chars + '='
+	let r0 = mac[30] as U32
+	let r1 = mac[31] as U32
+	let rem = (r0 << 16u32) | (r1 << 8u32)
+	out[43] = b64[((rem >> 18u32) & 0x3Fu32) as I64]
+	out[44] = b64[((rem >> 12u32) & 0x3Fu32) as I64]
+	out[45] = b64[((rem >> 6u32) & 0x3Fu32) as I64]
+	out[46] = b'='
+}
+
+/// Computes HMAC-SHA256 of `webhookId || "." || tsStr || "." || payload` via precomputed
+/// ipad/opad SHA-256 states with zero heap allocations.
+@NoGC
+fun ComputeHmacV1Into47(
+	secret: WebhookSecret,
+	idBytes: Slice[U8],
+	tsBytes: Slice[U8],
+	payBytes: Slice[U8],
+	var out: Array[U8, 47],
+) {
+	var inner = match secret.hmac {
+		.Some(p) => (*p).innerBase
+		.None => BuildHmacSha256States(secret.key.AsSlice()).0
+	}
+	var outer = match secret.hmac {
+		.Some(p) => (*p).outerBase
+		.None => BuildHmacSha256States(secret.key.AsSlice()).1
+	}
+	let prefixLen = idBytes.Len() + 1 + tsBytes.Len() + 1
+	if prefixLen <= 64 {
+		var pfx = Array[U8, 64].Zero()
+		var pos: I64 = 0
+		var i: I64 = 0
+		for i < idBytes.Len() {
+			pfx[pos] = idBytes[i]
+			pos += 1
+			i += 1
+		}
+		pfx[pos] = b'.'
+		pos += 1
+		i = 0
+		for i < tsBytes.Len() {
+			pfx[pos] = tsBytes[i]
+			pos += 1
+			i += 1
+		}
+		pfx[pos] = b'.'
+		pos += 1
+		inner.Update(pfx.AsSlice()[0..pos])
+	} else {
+		inner.Update(idBytes)
+		inner.Update(DOT_STR.Bytes())
+		inner.Update(tsBytes)
+		inner.Update(DOT_STR.Bytes())
+	}
+	inner.Update(payBytes)
+	let innerDigest = inner.Finish()
+	outer.Update(innerDigest.AsSlice())
+	let mac = outer.Finish()
+	EncodeV1MacInto47(mac.AsSlice(), var out)
 	crypto.Zeroize(mac.AsSlice())
-	"v1," + encoded
+}
+
+@NoGC
+fun AsciiEqualsLower(s: String, targetLower: String) -> Bool {
+	let n = targetLower.Len()
+	if s.Len() != n {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		var b = s.ByteAt(i)
+		if b >= b'A' && b <= b'Z' {
+			b = b + 32u8
+		}
+		if b != targetLower.ByteAt(i) {
+			return false
+		}
+		i += 1
+	}
+	true
 }
 
 fun LookupHeaderCaseInsensitive(headers: Map[String, String], targetLower: String) -> ?String {
 	if let .Some(v) = headers.Get(targetLower) {
 		return .Some(v)
 	}
-	let keys = headers.Keys()
-	for k in keys {
-		if k.ToAsciiLower() == targetLower {
-			return headers.Get(k)
+	for k, v in headers {
+		if AsciiEqualsLower(k, targetLower) {
+			return .Some(v)
 		}
 	}
 	.None
@@ -190,28 +385,89 @@ def Signer {
 		if HasControlOrCrLf(webhookId) {
 			return .Err(WebhookError.New(.InvalidHeader, "webhook-id must not contain CRLF or control characters"))
 		}
-		if webhookId.Trim().Len() == 0 {
+		if !HasNonWhitespace(webhookId) {
 			return .Err(WebhookError.New(.InvalidHeader, "webhook-id must not be empty"))
 		}
 		if timestampSec < 0 {
 			return .Err(WebhookError.New(.InvalidTimestamp, "webhook-timestamp must be non-negative"))
 		}
 		let tsStr = timestampSec.ToString()
-		let sb = StringBuilder.New()
+		let idBytes = webhookId.Bytes()
+		let tsBytes = tsStr.Bytes()
+		let payBytes = payload.Bytes()
+		let nSecrets = self.secrets.Len()
+		if nSecrets == 1 {
+			var out = Array[U8, 47].Zero()
+			ComputeHmacV1Into47(self.secrets[0], idBytes, tsBytes, payBytes, var out)
+			return .Ok(SignedHeaders{
+				webhookId: webhookId
+				webhookTimestamp: tsStr
+				webhookSignature: String.FromBytes(out.AsSlice())
+			})
+		}
+		let outLen = nSecrets * 47 + (nSecrets - 1)
+		let outBytes = List[U8].WithCapacity(outLen)
+		var expArr = Array[U8, 47].Zero()
 		var i = 0
-		for i < self.secrets.Len() {
+		for i < nSecrets {
 			if i > 0 {
-				sb.AppendByte(b' ')
+				outBytes.Push(b' ')
 			}
-			sb.Append(ComputeV1Signature(self.secrets[i], webhookId, tsStr, payload))
+			ComputeHmacV1Into47(self.secrets[i], idBytes, tsBytes, payBytes, var expArr)
+			outBytes.AppendSlice(expArr.AsSlice())
 			i += 1
 		}
+		crypto.Zeroize(expArr.AsSlice())
 		.Ok(SignedHeaders{
 			webhookId: webhookId
 			webhookTimestamp: tsStr
-			webhookSignature: sb.Build()
+			webhookSignature: String.FromBytes(outBytes.AsSlice())
 		})
 	}
+}
+
+/// Checks if `sigBytes` contains at least one `v1,<non-empty>` space-delimited token.
+@NoGC
+fun HasV1CandidateToken(sigBytes: Slice[U8]) -> Bool {
+	let n = sigBytes.Len()
+	var i: I64 = 0
+	for i < n {
+		for i < n && IsAsciiWhitespace(sigBytes[i]) {
+			i += 1
+		}
+		let start = i
+		for i < n && !IsAsciiWhitespace(sigBytes[i]) {
+			i += 1
+		}
+		let tokLen = i - start
+		if tokLen > 3 && sigBytes[start] == b'v' && sigBytes[start + 1] == b'1' && sigBytes[start + 2] == b',' {
+			return true
+		}
+	}
+	false
+}
+
+/// Constant-time scans all `v1,<sig>` tokens in `sigBytes` against `expected47` without short-circuiting.
+fun MatchAnyV1TokenConstantTime(sigBytes: Slice[U8], expected47: Slice[U8]) -> Bool {
+	let n = sigBytes.Len()
+	var matched = false
+	var i: I64 = 0
+	for i < n {
+		for i < n && IsAsciiWhitespace(sigBytes[i]) {
+			i += 1
+		}
+		let start = i
+		for i < n && !IsAsciiWhitespace(sigBytes[i]) {
+			i += 1
+		}
+		let tokLen = i - start
+		if tokLen > 3 && sigBytes[start] == b'v' && sigBytes[start + 1] == b'1' && sigBytes[start + 2] == b',' {
+			if crypto.ConstantTimeEq(expected47, sigBytes[start..i]) {
+				matched = true
+			}
+		}
+	}
+	matched
 }
 
 /// Inbound Standard Webhooks verifier with replay tolerance window, multi-secret rotation,
@@ -259,7 +515,7 @@ def Verifier {
 		if HasControlOrCrLf(rawWebhookId) {
 			return .Err(WebhookError.New(.InvalidHeader, "webhook-id contains CRLF or control characters"))
 		}
-		let webhookId = rawWebhookId.Trim()
+		let webhookId = TrimAsciiFast(rawWebhookId)
 		if webhookId.Len() == 0 {
 			return .Err(WebhookError.New(.InvalidHeader, "empty webhook-id header"))
 		}
@@ -270,7 +526,7 @@ def Verifier {
 		if HasControlOrCrLf(rawTs) {
 			return .Err(WebhookError.New(.InvalidTimestamp, "webhook-timestamp contains CRLF or control characters"))
 		}
-		let tsStr = rawTs.Trim()
+		let tsStr = TrimAsciiFast(rawTs)
 		let rawSigHeader = match LookupHeaderCaseInsensitive(headers, HEADER_WEBHOOK_SIGNATURE) {
 			.Some(v) => v
 			.None => return .Err(WebhookError.New(.InvalidHeader, "missing webhook-signature header"))
@@ -278,7 +534,7 @@ def Verifier {
 		if HasControlOrCrLf(rawSigHeader) {
 			return .Err(WebhookError.New(.InvalidHeader, "webhook-signature contains CRLF or control characters"))
 		}
-		let sigHeader = rawSigHeader.Trim()
+		let sigHeader = TrimAsciiFast(rawSigHeader)
 		if sigHeader.Len() == 0 {
 			return .Err(WebhookError.New(.InvalidHeader, "empty webhook-signature header"))
 		}
@@ -302,37 +558,30 @@ def Verifier {
 			))
 		}
 
-		// Parse space-delimited `<version>,<signature>` tokens.
-		let tokens = sigHeader.Split(" ")
-		let candidates: List[String] = []
-		for tok in tokens {
-			let t = tok.Trim()
-			if t.Len() == 0 {
-				continue
-			}
-			if t.StartsWith("v1,") && t.Len() > 3 {
-				candidates.Push(t)
-			}
-		}
-		if candidates.Len() == 0 {
+		let sigBytes = sigHeader.Bytes()
+		if !HasV1CandidateToken(sigBytes) {
 			return .Err(WebhookError.New(.SignatureMismatch, "no v1 signature found in webhook-signature header"))
 		}
 
-		// Check every secret against every v1 candidate using constant-time byte comparison.
+		// Stream signed content through precomputed SHA-256 HMAC states and compare every
+		// secret against every v1 token in constant time with zero heap allocations.
+		let idBytes = webhookId.Bytes()
+		let tsBytes = tsStr.Bytes()
+		let payBytes = payload.Bytes()
 		var matchedIdx: I64 = -1
-		var sIdx = 0
-		for sIdx < self.secrets.Len() {
-			let expected = ComputeV1Signature(self.secrets[sIdx], webhookId, tsStr, payload)
-			let expBytes = expected.Bytes()
-			for cand in candidates {
-				if crypto.ConstantTimeEq(expBytes, cand.Bytes()) {
-					if matchedIdx < 0 {
-						matchedIdx = sIdx
-					}
+		var expArr = Array[U8, 47].Zero()
+		var sIdx: I64 = 0
+		let nSecrets = self.secrets.Len()
+		for sIdx < nSecrets {
+			ComputeHmacV1Into47(self.secrets[sIdx], idBytes, tsBytes, payBytes, var expArr)
+			if MatchAnyV1TokenConstantTime(sigBytes, expArr.AsSlice()) {
+				if matchedIdx < 0 {
+					matchedIdx = sIdx
 				}
 			}
 			sIdx += 1
 		}
+		crypto.Zeroize(expArr.AsSlice())
 		if matchedIdx < 0 {
 			return .Err(WebhookError.New(.SignatureMismatch, "webhook signature verification failed"))
 		}

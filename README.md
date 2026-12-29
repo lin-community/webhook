@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Pure-Lin **Standard Webhooks / Svix** compatible signing and verification library (`v0.1.0`, `Lin >= 0.22.0`) and hardened outbound webhook dispatcher with fail-closed SSRF protection.
+Pure-Lin **Standard Webhooks / Svix** compatible signing and verification library (`v0.1.2`, `Lin >= 0.22.0`) and hardened outbound webhook dispatcher with fail-closed SSRF protection.
 
 ## Features
 
@@ -27,7 +27,7 @@ Add `webhook` to your `lin.toml` (requires `lin = ">=0.22.0"`):
 
 ```toml
 [dependencies]
-"lin-community/webhook" = ">=0.1.0"
+"lin-community/webhook" = ">=0.1.2"
 ```
 
 ## Quick Start
@@ -51,13 +51,13 @@ let resolver = webhook.StaticHostResolver.New()
 
 ## Benchmarks
 
-Verified on `Lin 0.22.0-dev` snapshot (native, commit `0f19f49`):
+Measured with `lin bench . --samples 5 --time 200ms` on Apple Silicon (`aarch64-macos`, `Lin 0.22.0-rc.1`):
 
-| Benchmark | Time |
-| --- | --- |
-| `BenchWebhookSignV1` | `2.4 us` |
-| `BenchWebhookVerifyDualSecret` | `5.5 us` |
-| `BenchWebhookSsrfValidatePublicUrl` | `1.7 us` |
+| Benchmark | `0.1.1` Baseline | `0.1.2` Optimized | Speedup | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BenchWebhookVerifyDualSecret` | `3.8 us` (`800 B / 16a`) | `1.9 us` | `2.00x` | `0 B` | `0` |
+| `BenchWebhookSsrfValidatePublicUrl` | `1.7 us` (`179 B / 4a`) | `940.7 ns` | `1.81x` | `15 B` | `1` |
+| `BenchWebhookSignV1` | `1.4 us` (`370 B / 8a`) | `776.7 ns` | `1.80x` | `63 B` | `2` |
 
 ## Cross-Target Support & Scope
 
