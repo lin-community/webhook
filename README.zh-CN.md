@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-纯 Lin **Standard Webhooks / Svix** 兼容签名验签库（`v0.1.2`，`Lin >= 0.22.0`）与加固的出站 Webhook 分发器，内置 fail-closed SSRF 防线。
+纯 Lin **Standard Webhooks / Svix** 兼容签名验签库（`v0.1.4`，`Lin >= 0.22.0`）与加固的出站 Webhook 分发器，内置 fail-closed SSRF 防线。
 
 ## 核心特性
 
@@ -27,7 +27,7 @@
 
 ```toml
 [dependencies]
-"lin-community/webhook" = ">=0.1.2"
+"lin-community/webhook" = "^0.1.4"
 ```
 
 ## 快速上手

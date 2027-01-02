@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Pure-Lin **Standard Webhooks / Svix** compatible signing and verification library (`v0.1.2`, `Lin >= 0.22.0`) and hardened outbound webhook dispatcher with fail-closed SSRF protection.
+Pure-Lin **Standard Webhooks / Svix** compatible signing and verification library (`v0.1.4`, `Lin >= 0.22.0`) and hardened outbound webhook dispatcher with fail-closed SSRF protection.
 
 ## Features
 
@@ -27,7 +27,7 @@ Add `webhook` to your `lin.toml` (requires `lin = ">=0.22.0"`):
 
 ```toml
 [dependencies]
-"lin-community/webhook" = ">=0.1.2"
+"lin-community/webhook" = "^0.1.4"
 ```
 
 ## Quick Start
