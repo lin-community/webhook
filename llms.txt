@@ -1,0 +1,44 @@
+# webhook 0.1.4 — Pure-Lin Standard Webhooks / Svix Signing & SSRF-Safe Dispatcher
+
+> Pure-Lin (`[pure]`, 0 unsafe, 0 FFI) Standard Webhooks / Svix 1.0 signing & verification plus fail-closed SSRF guard and resilient outbound dispatcher for Lin >= 0.22.0.
+> Repository: https://github.com/lin-community/webhook
+> License: Apache-2.0
+> Dependencies: lin-community/ip-trie >=0.1.1, lin-community/url >=0.2.1, lin-community/resilience >=0.1.3
+
+## Install
+
+```toml
+[dependencies]
+"lin-community/webhook" = "^0.1.4"
+```
+
+## Public API Summary
+
+- **Signing & Verification**: `HEADER_WEBHOOK_ID`, `HEADER_WEBHOOK_TIMESTAMP`, `HEADER_WEBHOOK_SIGNATURE`, `SECRET_PREFIX` (`whsec_`), `DEFAULT_TOLERANCE_SEC` (`300`), `WebhookSecret`, `SignedHeaders`, `VerifiedWebhook`, `Signer`, `Verifier`.
+- **Fail-Closed SSRF Guard**: `HostResolver`, `StaticHostResolver`, `SystemHostResolver` (`HAS_NET`), `SsrfPolicy`, `SsrfGuard`, `ValidatedTarget`.
+- **Resilient Dispatcher**: `WebhookTransport`, `HttpWebhookTransport` (`HAS_NET`), `TransportRequest`, `TransportResponse`, `DispatcherConfig`, `DeliveryReport`, `DeadLetterEvent`, `WebhookDispatcher`, `WebhookErrorKind`, `WebhookError`.
+
+## Quick Start
+
+```lin
+import webhook
+
+let secret = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
+let signer = try webhook.Signer.FromSecretString(secret)
+let verifier = try webhook.Verifier.FromSecretString(secret)
+let payload = "{\"event\":\"order.paid\"}"
+let signed = try signer.Sign("msg_001", 1700000000, payload)
+let verified = try verifier.Verify(signed.ToHeaderMap(), payload, 1700000010)
+```
+
+## Benchmarks (`Lin 0.22.0-rc.1`, `aarch64-macos`)
+
+- `BenchWebhookSignV1`: `776.7 ns` (`63 B/op`, `2 allocs/op`)
+- `BenchWebhookSsrfValidatePublicUrl`: `940.7 ns` (`15 B/op`, `1 alloc/op`)
+- `BenchWebhookVerifyDualSecret`: `1.9 us` (`0 B/op`, `0 allocs/op`)
+
+## Honest Limitations
+
+- Socket-level TOCTOU DNS rebinding defense depends on the `WebhookTransport` connecting directly to the validated IP.
+- No built-in persistent outbound job queue; DLQ events are handed off via callback.
+- `HttpWebhookTransport` and `SystemHostResolver` require `HAS_NET`; signing/verification/SSRF core compiles cleanly on `wasm32-wasi`.
